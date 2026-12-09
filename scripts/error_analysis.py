@@ -40,23 +40,40 @@ PAIRED_COMPARISONS = (
     ("B5", "B3"),
     ("B5", "B2"),
 )
+DIAGNOSTIC_COMPARISONS = (
+    ("B2_real_resample", "B1"),
+    ("B2_real_resample", "B2"),
+    ("B2_real_resample", "B3"),
+    ("B2_real_resample", "B4"),
+)
 
 
 def load_frozen_predictions(
     exps: tuple[str, ...] = DEFAULT_EXPS,
     registry_path: Path | None = None,
-) -> tuple[dict[str, dict[str, Any]], np.ndarray, list[str]]:
+    diagnostic_registry_path: Path | None = None,
+) -> tuple[dict[str, dict[str, Any]], np.ndarray, list[str], tuple[str, ...]]:
     reg_file = resolve_registry_path(registry_path)
     reg = json.loads(reg_file.read_text(encoding="utf-8"))
     if str(reg.get("status", "")).strip().lower() != "frozen":
         raise RuntimeError(f"Registry at '{reg_file}' is not frozen (status={reg.get('status')}).")
 
-    models = reg.get("models", {})
+    models = dict(reg.get("models", {}))
+    exp_list = list(exps)
+
+    diag_file = diagnostic_registry_path or (REPO_ROOT / "results" / "diagnostic_registry.json")
+    if diag_file.exists():
+        diag_reg = json.loads(diag_file.read_text(encoding="utf-8"))
+        for k, v in diag_reg.get("models", {}).items():
+            if k not in models:
+                models[k] = v
+                exp_list.append(k)
+
     data: dict[str, dict[str, Any]] = {}
     y_ref: np.ndarray | None = None
     sids_ref: list[str] | None = None
 
-    for exp in exps:
+    for exp in exp_list:
         if exp not in models:
             raise KeyError(f"Experiment '{exp}' missing from frozen registry '{reg_file}'")
         demo_seed = str(models[exp].get("demo_seed", 42))
@@ -80,11 +97,11 @@ def load_frozen_predictions(
         }
 
     assert y_ref is not None and sids_ref is not None
-    return data, y_ref, sids_ref
+    return data, y_ref, sids_ref, tuple(exp_list)
 
 
 def run_error_analysis(out_dir: Path | None = None, mirror_drive: bool = True) -> dict[str, pd.DataFrame]:
-    data, y_true, _ = load_frozen_predictions()
+    data, y_true, _, all_exps = load_frozen_predictions()
     orders = y_true.sum(axis=1)
     masks = {
         "overall": np.ones(len(y_true), dtype=bool),
@@ -95,7 +112,7 @@ def run_error_analysis(out_dir: Path | None = None, mirror_drive: bool = True) -
 
     # 1. Frozen thresholds table
     thr_rows = []
-    for exp in DEFAULT_EXPS:
+    for exp in all_exps:
         row: dict[str, Any] = {"experiment": exp, "rel_run": data[exp]["rel_run"]}
         for j, cls in enumerate(LABEL_ORDER):
             row[f"thr_{cls}"] = round(float(data[exp]["thresholds"][j]), 6)
@@ -108,7 +125,7 @@ def run_error_analysis(out_dir: Path | None = None, mirror_drive: bool = True) -
     n4 = int(m4.sum())
     ord4_rows = []
     for mode in DECODE_MODES:
-        for exp in DEFAULT_EXPS:
+        for exp in all_exps:
             yp = data[exp][mode][m4]
             fn_mat = (yt4 == 1) & (yp == 0)
             fp_mat = (yt4 == 0) & (yp == 1)
@@ -140,7 +157,7 @@ def run_error_analysis(out_dir: Path | None = None, mirror_drive: bool = True) -
     n34 = int(m34.sum())
     ord34_rows = []
     for mode in DECODE_MODES:
-        for exp in DEFAULT_EXPS:
+        for exp in all_exps:
             yp = data[exp][mode][m34]
             fn_mat = (yt34 == 1) & (yp == 0)
             fp_mat = (yt34 == 0) & (yp == 1)
@@ -160,9 +177,12 @@ def run_error_analysis(out_dir: Path | None = None, mirror_drive: bool = True) -
     df_ord34 = pd.DataFrame(ord34_rows)
 
     # 4. Paired exact-match contingency tables
+    comparisons = list(PAIRED_COMPARISONS)
+    if "B2_real_resample" in data:
+        comparisons.extend(DIAGNOSTIC_COMPARISONS)
     paired_rows = []
     for mode in DECODE_MODES:
-        for exp_a, exp_b in PAIRED_COMPARISONS:
+        for exp_a, exp_b in comparisons:
             for scope in ("overall", "order_3", "order_4", "order_3_4"):
                 mask = masks[scope]
                 ok_a = np.all(data[exp_a][mode][mask] == y_true[mask], axis=1)
@@ -191,7 +211,7 @@ def run_error_analysis(out_dir: Path | None = None, mirror_drive: bool = True) -
     # 5. Post-processing decomposition + exact causes of raw->val_threshold right-to-wrong flips
     post_rows = []
     flip_rows = []
-    for exp in DEFAULT_EXPS:
+    for exp in all_exps:
         for scope in ("overall", "order_3", "order_4", "order_3_4"):
             mask = masks[scope]
             yt = y_true[mask]
