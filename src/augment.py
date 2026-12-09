@@ -374,6 +374,24 @@ def build_pairs(
 
 def compute_pairs_fingerprint(pairs: list[dict[str, Any]]) -> str:
     """Compute canonical OS-independent 16-char SHA-256 fingerprint over ordered synthetic/resample pair records."""
+    if pairs and pairs[0].get("mode") == "proxy_ls":
+        canonical_proxy = [
+            [
+                str(r["pair_id"]),
+                "proxy_ls",
+                str(r["source_id_a"]),
+                str(r["source_id_b"]),
+                str(r["fine_class"]),
+                [int(v) for v in r["label"]],
+                str(r.get("mask_hash", "")),
+                int(r.get("seed", 0)),
+                [[int(p[0]), int(p[1])] for p in r["local_added_coords"]],
+                [[int(p[0]), int(p[1])] for p in r["random_added_coords"]],
+            ]
+            for r in pairs
+        ]
+        return hashlib.sha256(json.dumps(canonical_proxy, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
     if pairs and pairs[0].get("mode") == "real_resample":
         canonical_real = [
             [
@@ -1262,21 +1280,461 @@ def save_real_resample_artifacts(
     return {"pairs_jsonl": pairs_drive, "qa_json": qa_drive}
 
 
+def _component_linear_geometry(pts: np.ndarray) -> tuple[float, float, np.ndarray, np.ndarray]:
+    """Compute `(span, elongation, mean_pt, principal_unit_vec)` for a component's `(N, 2)` coordinates."""
+    span = float(np.hypot(pts[:, 0].max() - pts[:, 0].min(), pts[:, 1].max() - pts[:, 1].min()))
+    mean_pt = pts.mean(axis=0)
+    if len(pts) < 2:
+        return span, 1.0, mean_pt, np.array([1.0, 0.0], dtype=np.float64)
+    centered = pts - mean_pt
+    cov = (centered.T @ centered) / max(len(pts) - 1, 1)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    l_min = max(float(eigvals[0]), 0.0)
+    l_max = max(float(eigvals[1]), 0.0)
+    elong = float(np.sqrt((l_max + 1e-6) / (l_min + 0.25)))
+    principal = eigvecs[:, 1]
+    norm = float(np.linalg.norm(principal))
+    if norm > 0:
+        principal = principal / norm
+    return span, elong, mean_pt, principal
+
+
+def extract_scratch_candidate(wafer_s: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
+    """Extract an estimated Scratch ('S') candidate mask from a single-defect donor wafer via 8-CC geometry.
+
+    MixedWM38 provides wafer-level labels only; this mask is an estimated candidate region, not pixel GT.
+    """
+    valid = wafer_s != 0
+    fails = (wafer_s == 2) & valid
+    cc, n_cc = cc_label(fails, structure=np.ones((3, 3), dtype=int))
+    if n_cc == 0:
+        return np.zeros_like(fails, dtype=bool), {
+            "extracted_pixels": 0,
+            "num_components": 0,
+            "primary_pixels": 0,
+            "primary_span": 0.0,
+            "primary_elongation": 0.0,
+            "used_fallback": True,
+        }
+
+    sizes = np.bincount(cc.ravel())[1:]
+    candidates: list[dict[str, Any]] = []
+    for cid in np.where(sizes >= 5)[0] + 1:
+        pts = np.argwhere(cc == cid).astype(np.float64)
+        span, elong, mean_pt, pvec = _component_linear_geometry(pts)
+        candidates.append(
+            {
+                "cid": int(cid),
+                "size": int(len(pts)),
+                "pts": pts,
+                "span": span,
+                "elong": elong,
+                "mean_pt": mean_pt,
+                "pvec": pvec,
+                "score": span * min(elong, 8.0),
+            }
+        )
+
+    if not candidates:
+        top_cid = int(np.argmax(sizes)) + 1
+        mask = cc == top_cid
+        pts = np.argwhere(mask).astype(np.float64)
+        span, elong, _, _ = _component_linear_geometry(pts)
+        return mask, {
+            "extracted_pixels": int(mask.sum()),
+            "num_components": 1,
+            "primary_pixels": int(mask.sum()),
+            "primary_span": round(span, 3),
+            "primary_elongation": round(elong, 3),
+            "used_fallback": True,
+        }
+
+    strong = [c for c in candidates if c["size"] >= 10 and c["span"] >= 12.0 and c["elong"] >= 2.2]
+    used_fallback = False
+    if strong:
+        strong.sort(key=lambda c: c["score"], reverse=True)
+        primary = strong[0]
+    else:
+        candidates.sort(key=lambda c: c["score"], reverse=True)
+        primary = candidates[0]
+        used_fallback = True
+
+    selected_cids = [primary["cid"]]
+    p_pts = primary["pts"]
+    p_mean = primary["mean_pt"]
+    p_vec = primary["pvec"]
+    p_perp = np.array([-p_vec[1], p_vec[0]], dtype=np.float64)
+
+    for cand in candidates:
+        if cand["cid"] == primary["cid"]:
+            continue
+        if cand["size"] < 5 or cand["elong"] < 2.0 or cand["span"] < 5.0:
+            continue
+        if abs(float(np.dot(cand["pvec"], p_vec))) < 0.85:
+            continue
+        perp_dist = float(np.mean(np.abs((cand["pts"] - p_mean) @ p_perp)))
+        if perp_dist > 2.5:
+            continue
+        diff = cand["pts"][:, None, :] - p_pts[None, :, :]
+        min_gap = float(np.sqrt((diff ** 2).sum(axis=2)).min())
+        if min_gap <= 6.0:
+            selected_cids.append(cand["cid"])
+
+    out_mask = np.isin(cc, selected_cids)
+    return out_mask, {
+        "extracted_pixels": int(out_mask.sum()),
+        "num_components": len(selected_cids),
+        "primary_pixels": int(primary["size"]),
+        "primary_span": round(float(primary["span"]), 3),
+        "primary_elongation": round(float(primary["elong"]), 3),
+        "used_fallback": used_fallback,
+    }
+
+
+def build_proxy_ls_split_and_manifest(
+    corpus: WaferCorpus,
+    comp_gen_split: dict[str, Any],
+    target_pairs: int = 200,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Create held-out `L+S` low-order proxy split and shared 200-pair exact-net-matched manifest.
+
+    - Removes ALL `L+S` samples from `comp_gen.train_ids` and `comp_gen.val_ids`.
+    - Deduplicates the removed `comp_gen.train` `L+S` wafers by matrix hash to form `eval_ls_ids`.
+    - Records held-out unseen single-defect `L` and `S` IDs from `proxy_ls.val_ids` to audit false alarms.
+    - Builds `target_pairs` strictly mask-matched `(L_host, S_donor)` pairs using unique L and unique S
+      sources from `proxy_ls.train_ids`, storing exact equal-count `local_added_coords` and `random_added_coords`.
+    """
+    from src.dataset import compute_split_fingerprint
+
+    rng = np.random.default_rng(seed)
+    held_out_fc = "L+S"
+
+    proxy_train_ids: list[str] = []
+    removed_train_ls: list[str] = []
+    for sid in comp_gen_split["train_ids"]:
+        idx = corpus.id_to_index[sid]
+        if corpus.fine_classes[idx] == held_out_fc:
+            removed_train_ls.append(sid)
+        else:
+            proxy_train_ids.append(sid)
+
+    # Deduplicate held-out real L+S wafers by matrix hash (deterministic sorted canonical representative)
+    hash_to_ls_ids: dict[str, list[str]] = defaultdict(list)
+    for sid in sorted(removed_train_ls):
+        mh = corpus.matrix_hashes[corpus.id_to_index[sid]]
+        hash_to_ls_ids[mh].append(sid)
+    eval_ls_ids = sorted(ids[0] for ids in hash_to_ls_ids.values())
+
+    proxy_val_ids: list[str] = []
+    removed_val_ls: list[str] = []
+    for sid in comp_gen_split["val_ids"]:
+        idx = corpus.id_to_index[sid]
+        if corpus.fine_classes[idx] == held_out_fc:
+            removed_val_ls.append(sid)
+        else:
+            proxy_val_ids.append(sid)
+
+    eval_single_l_ids = [
+        sid for sid in proxy_val_ids if corpus.fine_classes[corpus.id_to_index[sid]] == "L"
+    ]
+    eval_single_s_ids = [
+        sid for sid in proxy_val_ids if corpus.fine_classes[corpus.id_to_index[sid]] == "S"
+    ]
+
+    split_doc: dict[str, Any] = {
+        "split_name": "proxy_ls",
+        "version": "2.2",
+        "scope": "developmental_proxy_held_out_two_mix",
+        "held_out_class": held_out_fc,
+        "dataset_fingerprint": corpus.dataset_fingerprint,
+        "parent_split_fingerprint": comp_gen_split["split_fingerprint"],
+        "seed": seed,
+        "train_ids": proxy_train_ids,
+        "val_ids": proxy_val_ids,
+        "test_ids": [],
+        "eval_ls_ids": eval_ls_ids,
+        "eval_single_l_ids": eval_single_l_ids,
+        "eval_single_s_ids": eval_single_s_ids,
+        "removed_val_ls_ids": removed_val_ls,
+        "stats": {
+            "train_count": len(proxy_train_ids),
+            "val_count": len(proxy_val_ids),
+            "eval_ls_raw_count": len(removed_train_ls),
+            "eval_ls_unique_hash_count": len(eval_ls_ids),
+            "eval_ls_duplicate_dropped": len(removed_train_ls) - len(eval_ls_ids),
+            "eval_single_l_count": len(eval_single_l_ids),
+            "eval_single_s_count": len(eval_single_s_ids),
+            "removed_val_ls_count": len(removed_val_ls),
+        },
+    }
+    split_doc["split_fingerprint"] = compute_split_fingerprint(split_doc)
+
+    # Build diversified strictly mask-matched (L_host, S_donor) pairs from proxy_train_ids ONLY
+    l_buckets: dict[str, list[int]] = defaultdict(list)
+    s_buckets: dict[str, list[int]] = defaultdict(list)
+    for sid in proxy_train_ids:
+        idx = corpus.id_to_index[sid]
+        if int(corpus.orders[idx]) != 1:
+            continue
+        fc = corpus.fine_classes[idx]
+        if fc not in ("L", "S"):
+            continue
+        mh = hash_wafer((corpus.wafers[idx] != 0).astype(np.uint8))
+        if fc == "L":
+            l_buckets[mh].append(idx)
+        else:
+            s_buckets[mh].append(idx)
+
+    common_masks = sorted(
+        [(min(len(l_buckets[mh]), len(s_buckets[mh])), mh) for mh in (set(l_buckets) & set(s_buckets))],
+        reverse=True,
+    )
+    if not common_masks:
+        raise RuntimeError("Proxy L+S block: no shared valid-mask bucket between L and S in proxy_ls.train_ids")
+
+    y_ls = [0, 0, 0, 0, 1, 0, 1, 0]  # L(4) + S(6)
+    manifest: list[dict[str, Any]] = []
+    used_l: set[str] = set()
+    used_s: set[str] = set()
+
+    for _, mh in common_masks:
+        if len(manifest) >= target_pairs:
+            break
+        la = [int(i) for i in rng.permutation(l_buckets[mh])]
+        sb = [int(i) for i in rng.permutation(s_buckets[mh])]
+        # Pair 1-to-1 without donor/host reuse first
+        for ia, ib in zip(la, sb):
+            if len(manifest) >= target_pairs:
+                break
+            sid_a = corpus.sample_ids[ia]
+            sid_b = corpus.sample_ids[ib]
+            wa = corpus.wafers[ia]
+            wb = corpus.wafers[ib]
+            valid = (wa != 0) & (wb != 0)
+            if not np.array_equal(wa != 0, wb != 0):
+                continue
+            fa = (wa == 2) & valid
+            fb = (wb == 2) & valid
+            s_mask, s_info = extract_scratch_candidate(wb)
+            net_local_mask = s_mask & (~fa) & valid
+            n_net = int(net_local_mask.sum())
+            donor_only_coords = np.argwhere(fb & (~fa) & valid)
+            if n_net <= 0 or len(donor_only_coords) < n_net:
+                continue
+            chosen = rng.choice(len(donor_only_coords), size=n_net, replace=False)
+            rand_coords = donor_only_coords[chosen]
+            local_coords = np.argwhere(net_local_mask)
+
+            used_l.add(sid_a)
+            used_s.add(sid_b)
+            manifest.append(
+                {
+                    "pair_id": f"pls_{len(manifest):05d}",
+                    "mode": "proxy_ls",
+                    "source_id_a": sid_a,
+                    "source_id_b": sid_b,
+                    "class_a": "L",
+                    "class_b": "S",
+                    "fine_class": held_out_fc,
+                    "label": y_ls,
+                    "mask_hash": mh,
+                    "seed": seed,
+                    "extracted_pixels": int(s_info["extracted_pixels"]),
+                    "net_added_pixels": n_net,
+                    "primary_span": s_info["primary_span"],
+                    "primary_elongation": s_info["primary_elongation"],
+                    "used_fallback": bool(s_info["used_fallback"]),
+                    "local_added_coords": [[int(r), int(c)] for r, c in local_coords.tolist()],
+                    "random_added_coords": [[int(r), int(c)] for r, c in rand_coords.tolist()],
+                }
+            )
+
+    if not manifest:
+        raise RuntimeError("Proxy L+S block: failed to build any valid L+S pairs")
+
+    pairs_fp = compute_pairs_fingerprint(manifest)
+    qa_summary = {
+        "mode": "proxy_ls",
+        "held_out_class": held_out_fc,
+        "seed": seed,
+        "target_count": target_pairs,
+        "actual_count": len(manifest),
+        "shortfall": int(target_pairs - len(manifest)),
+        "unique_source_a_L": len(used_l),
+        "unique_source_b_S": len(used_s),
+        "max_reuse_a": max(
+            [sum(1 for r in manifest if r["source_id_a"] == s) for s in used_l], default=0
+        ),
+        "max_reuse_b": max(
+            [sum(1 for r in manifest if r["source_id_b"] == s) for s in used_s], default=0
+        ),
+        "net_added_median": round(float(np.median([r["net_added_pixels"] for r in manifest])), 2),
+        "net_added_min": int(min(r["net_added_pixels"] for r in manifest)),
+        "net_added_max": int(max(r["net_added_pixels"] for r in manifest)),
+        "fallback_count": sum(1 for r in manifest if r["used_fallback"]),
+        "pairs_fingerprint": pairs_fp,
+        "split_fingerprint": split_doc["split_fingerprint"],
+        "dataset_fingerprint": corpus.dataset_fingerprint,
+    }
+    return {
+        "split": split_doc,
+        "pairs": manifest,
+        "qa_summary": qa_summary,
+    }
+
+
+def reconstruct_proxy_ls_wafer(
+    wa: np.ndarray,
+    wb: np.ndarray,
+    record: dict[str, Any],
+    augmentation: str,
+) -> np.ndarray:
+    """Deterministically reconstruct discrete `(52, 52)` wafer for `proxy_full_or`, `proxy_local_or`, or `proxy_random_or`."""
+    aug = augmentation.strip().lower()
+    valid = (wa != 0) & (wb != 0)
+    fa = (wa == 2) & valid
+    if aug == "proxy_full_or":
+        fb = (wb == 2) & valid
+        merged = fa | fb
+    elif aug == "proxy_local_or":
+        merged = fa.copy()
+        for r, c in record["local_added_coords"]:
+            merged[int(r), int(c)] = True
+    elif aug == "proxy_random_or":
+        merged = fa.copy()
+        for r, c in record["random_added_coords"]:
+            merged[int(r), int(c)] = True
+    else:
+        raise ValueError(f"Unsupported proxy augmentation '{augmentation}'")
+    out = np.where(valid, 1, 0).astype(np.uint8)
+    out[valid & merged] = 2
+    return out
+
+
+def verify_proxy_ls_manifest(
+    corpus: WaferCorpus,
+    split_data: dict[str, Any],
+    pairs_path: str | Path,
+) -> dict[str, Any]:
+    """Strictly verify `proxy_ls_pairs.jsonl` against raw corpus & `proxy_ls.train_ids` (exact net-added equality)."""
+    pairs = load_pairs_manifest(pairs_path)
+    pair_ids = [str(r["pair_id"]) for r in pairs]
+    if len(set(pair_ids)) != len(pair_ids):
+        raise ValueError(f"Proxy L+S manifest '{pairs_path}' contains duplicate pair_id entries")
+
+    train_set = set(split_data["train_ids"])
+    expected_y = [0, 0, 0, 0, 1, 0, 1, 0]
+    for r in pairs:
+        if str(r.get("mode", "")).strip().lower() != "proxy_ls":
+            raise ValueError(f"Proxy L+S record '{r.get('pair_id')}' has invalid mode='{r.get('mode')}'")
+        sid_a = str(r["source_id_a"])
+        sid_b = str(r["source_id_b"])
+        if sid_a not in train_set or sid_b not in train_set:
+            raise ValueError(f"Proxy L+S record '{r['pair_id']}' references non-training source ({sid_a}, {sid_b})")
+        ia = corpus.id_to_index[sid_a]
+        ib = corpus.id_to_index[sid_b]
+        if corpus.fine_classes[ia] != "L" or corpus.fine_classes[ib] != "S":
+            raise ValueError(
+                f"Proxy L+S record '{r['pair_id']}' expected (L, S), got ({corpus.fine_classes[ia]}, {corpus.fine_classes[ib]})"
+            )
+        if [int(v) for v in r["label"]] != expected_y:
+            raise ValueError(f"Proxy L+S record '{r['pair_id']}' label mismatch: {r['label']}")
+
+        wa = corpus.wafers[ia]
+        wb = corpus.wafers[ib]
+        va = wa != 0
+        vb = wb != 0
+        if not np.array_equal(va, vb):
+            raise ValueError(f"Proxy L+S record '{r['pair_id']}' valid wafer masks do not match")
+        if "mask_hash" in r and hash_wafer(va.astype(np.uint8)) != str(r["mask_hash"]):
+            raise ValueError(f"Proxy L+S record '{r['pair_id']}' mask_hash mismatch")
+
+        loc_c = r.get("local_added_coords", [])
+        rnd_c = r.get("random_added_coords", [])
+        if len(loc_c) == 0 or len(loc_c) != len(rnd_c) or len(loc_c) != int(r.get("net_added_pixels", -1)):
+            raise ValueError(
+                f"Proxy L+S record '{r['pair_id']}' net-added pixel count mismatch: "
+                f"local={len(loc_c)}, random={len(rnd_c)}, recorded={r.get('net_added_pixels')}"
+            )
+        # Ensure every local & random added coord is strictly inside donor-failed & host-normal (fb & ~fa)
+        fa = (wa == 2) & va
+        fb = (wb == 2) & vb
+        donor_only = fb & (~fa)
+        for tag, coords in (("local_added_coords", loc_c), ("random_added_coords", rnd_c)):
+            seen = set()
+            for pt in coords:
+                rr, cc_i = int(pt[0]), int(pt[1])
+                if (rr, cc_i) in seen:
+                    raise ValueError(f"Duplicate coordinate {(rr, cc_i)} in {tag} for '{r['pair_id']}'")
+                seen.add((rr, cc_i))
+                if not (0 <= rr < WAFER_SHAPE[0] and 0 <= cc_i < WAFER_SHAPE[1]) or not bool(donor_only[rr, cc_i]):
+                    raise ValueError(
+                        f"Coordinate {(rr, cc_i)} in {tag} for '{r['pair_id']}' is not donor-failed & host-normal"
+                    )
+
+    pairs_fp = compute_pairs_fingerprint(pairs)
+    return {
+        "pairs": pairs,
+        "pairs_fingerprint": pairs_fp,
+        "synthetic_fingerprint": pairs_fp,
+        "num_pairs": len(pairs),
+    }
+
+
+def save_proxy_ls_artifacts(
+    result: dict[str, Any],
+    split_out_dir: Path | None = None,
+    syn_out_dir: Path | None = None,
+    mirror_to_repo: bool | None = None,
+) -> dict[str, Path]:
+    """Save `splits/proxy_ls.json`, `synthetic/proxy_ls_pairs.jsonl`, and `synthetic/proxy_ls_qa_summary.json`."""
+    s_dir = split_out_dir or (REPO_ROOT / "splits")
+    s_dir.mkdir(parents=True, exist_ok=True)
+    split_dst = s_dir / "proxy_ls.json"
+    atomic_write_text(split_dst, json.dumps(result["split"], indent=2, ensure_ascii=False))
+
+    drive_syn = syn_out_dir or (get_drive_root(create=True) / "synthetic")
+    drive_syn.mkdir(parents=True, exist_ok=True)
+    should_mirror = (syn_out_dir is None) if mirror_to_repo is None else mirror_to_repo
+    repo_syn = REPO_ROOT / "synthetic"
+
+    jsonl_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in result["pairs"]) + "\n"
+    qa_text = json.dumps(result["qa_summary"], indent=2, ensure_ascii=False)
+
+    pairs_drive = drive_syn / "proxy_ls_pairs.jsonl"
+    qa_drive = drive_syn / "proxy_ls_qa_summary.json"
+    atomic_write_text(pairs_drive, jsonl_text)
+    atomic_write_text(qa_drive, qa_text)
+
+    if should_mirror and drive_syn.resolve() != repo_syn.resolve():
+        repo_syn.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(repo_syn / "proxy_ls_pairs.jsonl", jsonl_text)
+        atomic_write_text(repo_syn / "proxy_ls_qa_summary.json", qa_text)
+
+    return {
+        "split_json": split_dst,
+        "pairs_jsonl": pairs_drive,
+        "qa_json": qa_drive,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Generate paired B2/B3 offline synthetic datasets, B4/B5 soft-mix manifests, or B2_real_resample"
+        description="Generate paired B2/B3 offline synthetic datasets, B4/B5 soft-mix, B2_real_resample, or proxy_ls"
     )
     parser.add_argument(
         "--mode",
         type=str,
         default="union",
-        choices=["union", "mixup", "cutmix", "soft_all", "real_resample"],
-        help="Generation mode: 'union' (B2/B3), 'mixup' (B4), 'cutmix' (B5), 'soft_all' (B4+B5), or 'real_resample'",
+        choices=["union", "mixup", "cutmix", "soft_all", "real_resample", "proxy_ls"],
+        help="Generation mode: union, mixup, cutmix, soft_all, real_resample, or proxy_ls",
     )
     parser.add_argument("--data", type=str, default="data/raw.npz")
     parser.add_argument("--split", type=str, default="splits/comp_gen.json")
     parser.add_argument("--b2-pairs", type=str, default="synthetic/pairs.jsonl")
     parser.add_argument("--ratio", type=float, default=0.25)
+    parser.add_argument("--target-pairs", type=int, default=200)
     parser.add_argument("--max-area", type=int, default=1)
     parser.add_argument("--mixup-alpha", type=float, default=0.4)
     parser.add_argument("--cutmix-alpha", type=float, default=1.0)
@@ -1288,6 +1746,19 @@ def main() -> None:
     split_path = REPO_ROOT / args.split if not Path(args.split).is_absolute() else Path(args.split)
     comp_gen = json.loads(split_path.read_text(encoding="utf-8"))
     verify_split_integrity(corpus, comp_gen, split_file=split_path)
+
+    if args.mode == "proxy_ls":
+        res = build_proxy_ls_split_and_manifest(
+            corpus,
+            comp_gen,
+            target_pairs=args.target_pairs,
+            seed=args.seed,
+        )
+        paths = save_proxy_ls_artifacts(res)
+        print("Saved proxy_ls split & manifest:", {k: str(v) for k, v in paths.items()})
+        print("Split stats:", json.dumps(res["split"]["stats"], indent=2, ensure_ascii=False))
+        print("QA Summary:", json.dumps(res["qa_summary"], indent=2, ensure_ascii=False))
+        return
 
     if args.mode == "union":
         res = build_pairs(

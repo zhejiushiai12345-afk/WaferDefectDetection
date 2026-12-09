@@ -7,7 +7,12 @@ import json
 import numpy as np
 import pytest
 
-from src.augment import verify_real_resample_manifest, verify_soft_mix_manifest, verify_synthetic_pool
+from src.augment import (
+    verify_proxy_ls_manifest,
+    verify_real_resample_manifest,
+    verify_soft_mix_manifest,
+    verify_synthetic_pool,
+)
 from src.dataset import load_data, verify_split_integrity, verify_splits
 from src.paths import REPO_ROOT, resolve_data_path
 
@@ -109,3 +114,17 @@ def test_real_frozen_splits_and_paired_manifest() -> None:
             b2_fcs = [json.loads(line)["fine_class"] for line in pairs_file.read_text(encoding="utf-8").splitlines() if line.strip()]
             rr_fcs = [r["fine_class"] for r in info_rr["pairs"]]
             assert rr_fcs == b2_fcs
+
+    # Verify held-out L+S developmental proxy split & 200-pair exact-net-matched manifest
+    proxy_split_file = REPO_ROOT / "splits" / "proxy_ls.json"
+    proxy_pairs_file = REPO_ROOT / "synthetic" / "proxy_ls_pairs.jsonl"
+    if proxy_split_file.exists() and proxy_pairs_file.exists():
+        p_split = json.loads(proxy_split_file.read_text(encoding="utf-8"))
+        verify_split_integrity(corpus, p_split, split_file=proxy_split_file)
+        assert len(p_split["train_ids"]) == 8811
+        assert len(p_split["eval_ls_ids"]) == 200
+        assert len(p_split["eval_single_l_ids"]) == 100
+        p_info = verify_proxy_ls_manifest(corpus=corpus, split_data=p_split, pairs_path=proxy_pairs_file)
+        assert p_info["num_pairs"] == 200
+        assert len({r["source_id_a"] for r in p_info["pairs"]}) == 200
+        assert len({r["source_id_b"] for r in p_info["pairs"]}) == 200

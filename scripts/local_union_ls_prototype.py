@@ -510,19 +510,23 @@ def run_prototype(out_dir: Path | None = None, mirror_drive: bool = True, seed: 
             s_mask, s_info = extract_scratch_candidate(wb)
             s_mask = s_mask & valid
             k_ext = int(s_mask.sum())
-            w_local = compose_wafer(valid, fa | s_mask)
-            # 4. Random Matched OR (keep L host 100% intact, transplant exact same k random failed pixels from S donor)
-            fb_coords = np.argwhere(fb)
+            net_local_mask = s_mask & (~fa)
+            net_local = int(net_local_mask.sum())
+            w_local = compose_wafer(valid, fa | net_local_mask)
+
+            # 4. Exact Net-Added Random Matched OR: sample EXACTLY `net_local` pixels from
+            # donor-failed & host-normal (`fb & ~fa`) so w_local and w_rand have IDENTICAL final fail_ratio!
+            donor_only_coords = np.argwhere(fb & (~fa))
             r_mask = np.zeros_like(valid, dtype=bool)
-            if k_ext > 0 and len(fb_coords) > 0:
-                pick_k = min(k_ext, len(fb_coords))
-                chosen = rng.choice(len(fb_coords), size=pick_k, replace=False)
-                pts = fb_coords[chosen]
+            if net_local > 0 and len(donor_only_coords) > 0:
+                pick_n = min(net_local, len(donor_only_coords))
+                chosen = rng.choice(len(donor_only_coords), size=pick_n, replace=False)
+                pts = donor_only_coords[chosen]
                 r_mask[pts[:, 0], pts[:, 1]] = True
             w_rand = compose_wafer(valid, fa | r_mask)
-
-            net_local = int((s_mask & ~fa).sum())
-            net_rand = int((r_mask & ~fa).sum())
+            net_rand = int((r_mask & (~fa)).sum())
+            assert net_local == net_rand, f"Net-added mismatch on {rec['pair_id']}: {net_local} vs {net_rand}"
+            assert int((w_local == 2).sum()) == int((w_rand == 2).sum())
             qa_rows.append(
                 {
                     "pair_set": set_name,
@@ -531,10 +535,12 @@ def run_prototype(out_dir: Path | None = None, mirror_drive: bool = True, seed: 
                     "source_id_b": sid_b,
                     "donor_total_fails": int(fb.sum()),
                     "host_total_fails": int(fa.sum()),
+                    "donor_only_available": int(len(donor_only_coords)),
                     "extracted_pixels": k_ext,
                     "extracted_share_of_donor": round(k_ext / max(int(fb.sum()), 1), 4),
                     "net_added_local": net_local,
                     "net_added_random": net_rand,
+                    "net_added_abs_diff": abs(net_local - net_rand),
                     "num_components": s_info["num_components"],
                     "primary_span": s_info["primary_span"],
                     "primary_elongation": s_info["primary_elongation"],

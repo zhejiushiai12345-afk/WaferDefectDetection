@@ -127,12 +127,14 @@ def expected_split_name_for_experiment(
         group_req = "standard"
     elif re.fullmatch(r"B\d+(?:[_\-].*)?", exp):
         group_req = "comp_gen"
+    elif re.fullmatch(r"P_LS(?:[_\-].*)?", exp):
+        group_req = "proxy_ls"
 
-    aug_req: str | None = (
-        "comp_gen"
-        if aug in ("union_direct", "union_denoised", "mixup", "cutmix", "real_resample")
-        else None
-    )
+    aug_req: str | None = None
+    if aug in ("union_direct", "union_denoised", "mixup", "cutmix", "real_resample"):
+        aug_req = "comp_gen"
+    elif aug in ("proxy_full_or", "proxy_local_or", "proxy_random_or"):
+        aug_req = "proxy_ls"
 
     if group_req and aug_req and group_req != aug_req:
         raise ValueError(
@@ -184,6 +186,15 @@ def compute_split_fingerprint(split_data: dict[str, Any]) -> str:
             split_data["train_ids"],
             split_data["val_ids"],
             split_data["test_ids"],
+        ]
+    elif split_name == "proxy_ls":
+        payload = [
+            split_data["parent_split_fingerprint"],
+            split_data["seed"],
+            split_data["held_out_class"],
+            split_data["train_ids"],
+            split_data["val_ids"],
+            split_data["eval_ls_ids"],
         ]
     else:
         raise ValueError(f"Unsupported or missing split_name in split JSON: '{split_name}'")
@@ -267,6 +278,48 @@ def verify_split_integrity(
                     )
                 if std_doc.get("test_ids") != test_ids:
                     raise ValueError("comp_gen.test_ids does not match sibling standard.json test_ids")
+    elif split_data.get("split_name") == "proxy_ls":
+        held_out_fc = str(split_data.get("held_out_class", "L+S"))
+        eval_ls_ids = split_data.get("eval_ls_ids", [])
+        if not eval_ls_ids:
+            raise ValueError("proxy_ls split is missing non-empty 'eval_ls_ids'")
+        if test_ids:
+            raise ValueError("proxy_ls development split must keep test_ids empty (never touches standard.test)")
+        s_ev = set(eval_ls_ids)
+        if len(s_ev) != len(eval_ls_ids):
+            raise ValueError("Duplicate sample IDs detected inside proxy_ls.eval_ls_ids")
+        if (s_tr & s_ev) or (s_va & s_ev):
+            raise ValueError("proxy_ls.eval_ls_ids overlaps with train_ids or val_ids")
+        for sid in train_ids + val_ids:
+            idx = corpus.id_to_index[sid]
+            if int(corpus.orders[idx]) >= 3:
+                raise ValueError(f"High-order sample {sid} leaked into proxy_ls train/val")
+            if corpus.fine_classes[idx] == held_out_fc:
+                raise ValueError(f"Held-out class '{held_out_fc}' sample {sid} leaked into proxy_ls train/val")
+        ev_hashes = set()
+        for sid in eval_ls_ids:
+            idx = corpus.id_to_index[sid]
+            if corpus.fine_classes[idx] != held_out_fc:
+                raise ValueError(f"Non-{held_out_fc} sample {sid} found inside proxy_ls.eval_ls_ids")
+            ev_hashes.add(corpus.matrix_hashes[idx])
+        if len(ev_hashes) != len(eval_ls_ids):
+            raise ValueError("proxy_ls.eval_ls_ids contains duplicate wafer matrices (must be hash-deduplicated)")
+        tr_hashes = {corpus.matrix_hashes[corpus.id_to_index[sid]] for sid in train_ids}
+        va_hashes = {corpus.matrix_hashes[corpus.id_to_index[sid]] for sid in val_ids}
+        if (ev_hashes & tr_hashes) or (ev_hashes & va_hashes):
+            raise ValueError("Matrix hash overlap detected between proxy_ls.eval_ls_ids and train/val")
+        if split_file is not None:
+            sibling_cg = split_file.parent / "comp_gen.json"
+            if sibling_cg.exists():
+                cg_doc = json.loads(sibling_cg.read_text(encoding="utf-8"))
+                if cg_doc.get("split_fingerprint") != split_data.get("parent_split_fingerprint"):
+                    raise ValueError("proxy_ls parent_split_fingerprint does not match sibling comp_gen.json")
+                cg_tr_set = set(cg_doc.get("train_ids", []))
+                cg_va_set = set(cg_doc.get("val_ids", []))
+                if not s_tr.issubset(cg_tr_set) or not s_ev.issubset(cg_tr_set):
+                    raise ValueError("proxy_ls train_ids/eval_ls_ids must be strict subsets of comp_gen.train_ids")
+                if not s_va.issubset(cg_va_set):
+                    raise ValueError("proxy_ls val_ids must be a strict subset of comp_gen.val_ids")
 
     return {
         "dataset_fingerprint": corpus.dataset_fingerprint,

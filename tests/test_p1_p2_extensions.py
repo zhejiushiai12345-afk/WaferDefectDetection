@@ -10,11 +10,15 @@ import pytest
 import torch
 
 from src.augment import (
+    build_proxy_ls_split_and_manifest,
     build_real_resample_manifest,
     build_soft_mix_manifest,
+    reconstruct_proxy_ls_wafer,
     reconstruct_soft_mix_sample,
+    save_proxy_ls_artifacts,
     save_real_resample_artifacts,
     save_soft_mix_artifacts,
+    verify_proxy_ls_manifest,
     verify_real_resample_manifest,
     verify_soft_mix_manifest,
 )
@@ -308,3 +312,76 @@ def test_b2_real_resample_manifest_verification_and_matched_pool_draws(
     ev = evaluate_checkpoint(res_rr["checkpoint"], split_name="val", corpus=corpus, device="cpu", save_outputs=False)
     assert ev["experiment_id"] == "B2_real_resample"
     assert 0.0 <= ev["macro_ap"] <= 1.0
+
+
+def test_proxy_ls_four_arms_exact_net_added_and_smoke_train(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = _build_mini_project(tmp_path)
+    monkeypatch.setenv("WAFER_DRIVE_DIR", str(tmp_path))
+    corpus = proj["corpus"]
+    cg_split = proj["cg_split"]
+
+    # Inject miniature L+S wafers into comp_gen.train to exercise proxy_ls derivation cleanly
+    extra_wafers = []
+    extra_y = []
+    for k in range(4):
+        w = _make_circular_wafer([(18, 18 + k), (18, 19 + k), (28, 16 + k), (29, 17 + k), (30, 18 + k)])
+        extra_wafers.append(w)
+        yv = np.zeros(8, dtype=np.float32)
+        yv[4] = 1.0  # L
+        yv[6] = 1.0  # S
+        extra_y.append(yv)
+
+    from src.dataset import import_and_save_canonical, make_splits
+
+    all_w = np.concatenate([corpus.wafers, np.stack(extra_wafers, axis=0)], axis=0)
+    all_y = np.concatenate([corpus.y, np.stack(extra_y, axis=0)], axis=0)
+    src_npz = tmp_path / "src_proxy.npz"
+    np.savez_compressed(src_npz, wafers=all_w, y=all_y)
+    p_raw = tmp_path / "data" / "raw_proxy.npz"
+    p_corpus = import_and_save_canonical(src_npz, p_raw)
+    p_splits = tmp_path / "splits_proxy"
+    _, p_cg = make_splits(p_corpus, seed=42, b_two_mix_ratio=0.5, save_dir=p_splits)
+
+    built = build_proxy_ls_split_and_manifest(p_corpus, p_cg, target_pairs=4, seed=42)
+    paths = save_proxy_ls_artifacts(built, split_out_dir=p_splits, syn_out_dir=tmp_path / "syn_proxy", mirror_to_repo=False)
+
+    verified = verify_proxy_ls_manifest(p_corpus, built["split"], paths["pairs_jsonl"])
+    assert verified["num_pairs"] >= 1
+
+    # Verify exact pixel-count equality between proxy_local_or and proxy_random_or on every reconstructed pair
+    for rec in verified["pairs"]:
+        wa = p_corpus.wafers[p_corpus.id_to_index[rec["source_id_a"]]]
+        wb = p_corpus.wafers[p_corpus.id_to_index[rec["source_id_b"]]]
+        w_loc = reconstruct_proxy_ls_wafer(wa, wb, rec, "proxy_local_or")
+        w_rnd = reconstruct_proxy_ls_wafer(wa, wb, rec, "proxy_random_or")
+        w_full = reconstruct_proxy_ls_wafer(wa, wb, rec, "proxy_full_or")
+        assert int((w_loc == 2).sum()) == int((w_rnd == 2).sum())
+        assert int((w_full == 2).sum()) >= int((w_loc == 2).sum())
+
+    # Smoke train all 4 proxy arms and verify identical augmented draw count across the 3 augmented arms
+    metas = {}
+    for exp_id in ("P_LS_none", "P_LS_full_or", "P_LS_local_or", "P_LS_rand_or"):
+        cfg = json.loads((REPO_ROOT / "configs" / f"{exp_id}.json").read_text(encoding="utf-8"))
+        cfg["data_path"] = str(p_raw)
+        cfg["split_path"] = str(paths["split_json"])
+        if cfg["pairs_path"] is not None:
+            cfg["pairs_path"] = str(paths["pairs_jsonl"])
+        cfg["batch_size"] = 16
+        res = train(
+            cfg,
+            max_steps_override=2,
+            eval_interval_override=2,
+            run_id_override=f"smoke_{exp_id}",
+            device_override="cpu",
+        )
+        metas[exp_id] = res["metadata"]
+        assert res["metadata"]["status"] == "completed"
+
+    assert metas["P_LS_none"]["augmented_samples_drawn_total"] == 0
+    assert (
+        metas["P_LS_full_or"]["augmented_samples_drawn_total"]
+        == metas["P_LS_local_or"]["augmented_samples_drawn_total"]
+        == metas["P_LS_rand_or"]["augmented_samples_drawn_total"]
+    )

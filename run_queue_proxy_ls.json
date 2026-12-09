@@ -1,0 +1,10 @@
+{
+  "version": "2.2",
+  "description": "Developmental held-out L+S proxy queue (4 strictly matched arms: none, full OR, local scratch OR, exact-net-matched random OR).",
+  "queue": [
+    {"experiment_id": "P_LS_none", "config": "configs/P_LS_none.json", "seed": 42, "commit": "HEAD", "status": "pending"},
+    {"experiment_id": "P_LS_full_or", "config": "configs/P_LS_full_or.json", "seed": 42, "commit": "HEAD", "status": "pending"},
+    {"experiment_id": "P_LS_local_or", "config": "configs/P_LS_local_or.json", "seed": 42, "commit": "HEAD", "status": "pending"},
+    {"experiment_id": "P_LS_rand_or", "config": "configs/P_LS_rand_or.json", "seed": 42, "commit": "HEAD", "status": "pending"}
+  ]
+}

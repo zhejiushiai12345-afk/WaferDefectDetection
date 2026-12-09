@@ -20,7 +20,9 @@ from torch.utils.data import DataLoader, Dataset
 
 from src import INPUT_SHAPE, LABEL_ORDER, NUM_CLASSES
 from src.augment import (
+    reconstruct_proxy_ls_wafer,
     reconstruct_soft_mix_sample,
+    verify_proxy_ls_manifest,
     verify_real_resample_manifest,
     verify_soft_mix_manifest,
     verify_synthetic_pool,
@@ -116,6 +118,9 @@ SUPPORTED_AUGMENTATIONS: tuple[str, ...] = (
     "mixup",
     "cutmix",
     "real_resample",
+    "proxy_full_or",
+    "proxy_local_or",
+    "proxy_random_or",
 )
 
 
@@ -384,6 +389,35 @@ def train(
         synthetic_fp = syn_check["synthetic_fingerprint"]
         augmentation_mode = "offline_union_pool"
         target_aug = int(round(float(cfg.get("synthetic_ratio", 0.25)) * len(raw_train_ids)))
+        generated_aug = len(syn_wafers)
+    elif augmentation in ("proxy_full_or", "proxy_local_or", "proxy_random_or"):
+        pairs_rel = cfg.get("pairs_path")
+        if not pairs_rel:
+            raise ValueError(f"Augmentation '{augmentation}' requires 'pairs_path' in config")
+        p_check = verify_proxy_ls_manifest(
+            corpus=corpus,
+            split_data=split_data,
+            pairs_path=pairs_rel,
+        )
+        pairs_fp = p_check["pairs_fingerprint"]
+        synthetic_fp = p_check["synthetic_fingerprint"]
+        p_recs = p_check["pairs"]
+        syn_wafers = np.stack(
+            [
+                reconstruct_proxy_ls_wafer(
+                    corpus.wafers[corpus.id_to_index[str(r["source_id_a"])]],
+                    corpus.wafers[corpus.id_to_index[str(r["source_id_b"])]],
+                    r,
+                    augmentation=augmentation,
+                )
+                for r in p_recs
+            ],
+            axis=0,
+        ).astype(np.uint8)
+        syn_y = np.array([r["label"] for r in p_recs], dtype=np.float32)
+        syn_ids = [str(r["pair_id"]) for r in p_recs]
+        augmentation_mode = f"offline_{augmentation}_pool"
+        target_aug = int(cfg.get("target_augmented_samples", len(p_recs)))
         generated_aug = len(syn_wafers)
     elif augmentation == "real_resample":
         pairs_rel = cfg.get("pairs_path")

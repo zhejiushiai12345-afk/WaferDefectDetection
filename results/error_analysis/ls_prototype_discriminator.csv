@@ -11,10 +11,10 @@ orig_b2_173,Local_Scratch_OR,iso1_density_only,164,12,5,0.5795,0.0458,29.4
 orig_b2_173,Local_Scratch_OR,fail_ratio_only,164,12,5,0.6422,0.0556,29.4
 orig_b2_173,Local_Scratch_OR,basic_6_morph,164,12,5,0.6484,0.0657,29.4
 orig_b2_173,Local_Scratch_OR,morph_plus_shape_8,164,12,5,0.7979,0.048,29.4
-orig_b2_173,Random_Matched_OR,iso1_density_only,164,12,5,0.642,0.0471,29.4
-orig_b2_173,Random_Matched_OR,fail_ratio_only,164,12,5,0.6403,0.0496,29.4
-orig_b2_173,Random_Matched_OR,basic_6_morph,164,12,5,0.9617,0.0074,29.4
-orig_b2_173,Random_Matched_OR,morph_plus_shape_8,164,12,5,0.9901,0.0029,29.4
+orig_b2_173,Random_Matched_OR,iso1_density_only,164,12,5,0.5988,0.0698,29.4
+orig_b2_173,Random_Matched_OR,fail_ratio_only,164,12,5,0.6422,0.0556,29.4
+orig_b2_173,Random_Matched_OR,basic_6_morph,164,12,5,0.9546,0.0135,29.4
+orig_b2_173,Random_Matched_OR,morph_plus_shape_8,164,12,5,0.9857,0.0085,29.4
 diverse_173,B2_full_OR,iso1_density_only,173,173,5,1.0,0.0,26.6
 diverse_173,B2_full_OR,fail_ratio_only,173,173,5,1.0,0.0,26.6
 diverse_173,B2_full_OR,basic_6_morph,173,173,5,1.0,0.0,26.6
@@ -27,7 +27,7 @@ diverse_173,Local_Scratch_OR,iso1_density_only,173,173,5,0.592,0.0258,26.6
 diverse_173,Local_Scratch_OR,fail_ratio_only,173,173,5,0.6316,0.0294,26.6
 diverse_173,Local_Scratch_OR,basic_6_morph,173,173,5,0.6044,0.0268,26.6
 diverse_173,Local_Scratch_OR,morph_plus_shape_8,173,173,5,0.7851,0.0283,26.6
-diverse_173,Random_Matched_OR,iso1_density_only,173,173,5,0.6707,0.0392,26.6
-diverse_173,Random_Matched_OR,fail_ratio_only,173,173,5,0.6382,0.0269,26.6
-diverse_173,Random_Matched_OR,basic_6_morph,173,173,5,0.9826,0.0125,26.6
-diverse_173,Random_Matched_OR,morph_plus_shape_8,173,173,5,0.9951,0.0039,26.6
+diverse_173,Random_Matched_OR,iso1_density_only,173,173,5,0.6681,0.0358,26.6
+diverse_173,Random_Matched_OR,fail_ratio_only,173,173,5,0.6316,0.0294,26.6
+diverse_173,Random_Matched_OR,basic_6_morph,173,173,5,0.9818,0.01,26.6
+diverse_173,Random_Matched_OR,morph_plus_shape_8,173,173,5,0.996,0.0035,26.6
