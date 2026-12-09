@@ -1,0 +1,94 @@
+{
+  "mode": "real_resample",
+  "seed": 42,
+  "target_count": 2253,
+  "actual_count": 2253,
+  "shortfall": 0,
+  "total_unique_selected_in_slots": 2253,
+  "total_extra_repeats_within_slots": 0,
+  "note": "Each selected real order-2 wafer already appears once in the 9,011 raw comp_gen.train pool; slot_repeat_index=0 means 1 copy in the 2,253 extra slots (2 copies total in the 11,264 combined pool).",
+  "by_fine_class": {
+    "C+EL": {
+      "available_real_in_comp_gen_train": 200,
+      "target_quota": 174,
+      "unique_selected_in_slots": 174,
+      "extra_repeats_within_slots": 0
+    },
+    "C+ER": {
+      "available_real_in_comp_gen_train": 200,
+      "target_quota": 174,
+      "unique_selected_in_slots": 174,
+      "extra_repeats_within_slots": 0
+    },
+    "C+L": {
+      "available_real_in_comp_gen_train": 200,
+      "target_quota": 174,
+      "unique_selected_in_slots": 174,
+      "extra_repeats_within_slots": 0
+    },
+    "C+S": {
+      "available_real_in_comp_gen_train": 200,
+      "target_quota": 174,
+      "unique_selected_in_slots": 174,
+      "extra_repeats_within_slots": 0
+    },
+    "D+EL": {
+      "available_real_in_comp_gen_train": 200,
+      "target_quota": 173,
+      "unique_selected_in_slots": 173,
+      "extra_repeats_within_slots": 0
+    },
+    "D+ER": {
+      "available_real_in_comp_gen_train": 200,
+      "target_quota": 173,
+      "unique_selected_in_slots": 173,
+      "extra_repeats_within_slots": 0
+    },
+    "D+L": {
+      "available_real_in_comp_gen_train": 200,
+      "target_quota": 173,
+      "unique_selected_in_slots": 173,
+      "extra_repeats_within_slots": 0
+    },
+    "D+S": {
+      "available_real_in_comp_gen_train": 200,
+      "target_quota": 173,
+      "unique_selected_in_slots": 173,
+      "extra_repeats_within_slots": 0
+    },
+    "EL+L": {
+      "available_real_in_comp_gen_train": 200,
+      "target_quota": 173,
+      "unique_selected_in_slots": 173,
+      "extra_repeats_within_slots": 0
+    },
+    "EL+S": {
+      "available_real_in_comp_gen_train": 200,
+      "target_quota": 173,
+      "unique_selected_in_slots": 173,
+      "extra_repeats_within_slots": 0
+    },
+    "ER+L": {
+      "available_real_in_comp_gen_train": 200,
+      "target_quota": 173,
+      "unique_selected_in_slots": 173,
+      "extra_repeats_within_slots": 0
+    },
+    "ER+S": {
+      "available_real_in_comp_gen_train": 200,
+      "target_quota": 173,
+      "unique_selected_in_slots": 173,
+      "extra_repeats_within_slots": 0
+    },
+    "L+S": {
+      "available_real_in_comp_gen_train": 200,
+      "target_quota": 173,
+      "unique_selected_in_slots": 173,
+      "extra_repeats_within_slots": 0
+    }
+  },
+  "pairs_fingerprint": "23fbe91dbef9c79f",
+  "dataset_fingerprint": "fedda62cc26cdb67",
+  "split_fingerprint": "4bc5da55f847e321",
+  "aligned_b2_pairs_fingerprint": "4cc486228f20fdee"
+}

@@ -7,7 +7,7 @@ import json
 import numpy as np
 import pytest
 
-from src.augment import verify_soft_mix_manifest, verify_synthetic_pool
+from src.augment import verify_real_resample_manifest, verify_soft_mix_manifest, verify_synthetic_pool
 from src.dataset import load_data, verify_split_integrity, verify_splits
 from src.paths import REPO_ROOT, resolve_data_path
 
@@ -99,3 +99,13 @@ def test_real_frozen_splits_and_paired_manifest() -> None:
             expected_alpha=1.0,
         )
         assert info_b5["num_pairs"] == 2253
+
+    # Verify slot-aligned real 2-mixed resampling diagnostic manifest (B2_real_resample)
+    rr_manifest = REPO_ROOT / "synthetic" / "b2_real_resample_pairs.jsonl"
+    if rr_manifest.exists():
+        info_rr = verify_real_resample_manifest(corpus=corpus, split_data=cg, pairs_path=rr_manifest)
+        assert info_rr["num_pairs"] == 2253
+        if pairs_file.exists():
+            b2_fcs = [json.loads(line)["fine_class"] for line in pairs_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            rr_fcs = [r["fine_class"] for r in info_rr["pairs"]]
+            assert rr_fcs == b2_fcs

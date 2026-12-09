@@ -10,9 +10,12 @@ import pytest
 import torch
 
 from src.augment import (
+    build_real_resample_manifest,
     build_soft_mix_manifest,
     reconstruct_soft_mix_sample,
+    save_real_resample_artifacts,
     save_soft_mix_artifacts,
+    verify_real_resample_manifest,
     verify_soft_mix_manifest,
 )
 from src.dataset import encode, expected_split_name_for_experiment
@@ -241,3 +244,67 @@ def test_p1_p2_all_five_strategies_smoke_train_eval_predict(
 
         pred = predict(sample_wafer, res["checkpoint"], decode_mode="val_threshold+constraint", device="cpu")
         assert len(pred["scores"]) == 8
+
+
+def test_b2_real_resample_manifest_verification_and_matched_pool_draws(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = _build_mini_project(tmp_path)
+    monkeypatch.setenv("WAFER_DRIVE_DIR", str(tmp_path))
+    corpus = proj["corpus"]
+    cg_split = proj["cg_split"]
+
+    # Build a miniature B2 pair list whose fine_classes exist in mini comp_gen.train order-2
+    real_o2_ids = [sid for sid in cg_split["train_ids"] if int(corpus.orders[corpus.id_to_index[sid]]) == 2]
+    assert len(real_o2_ids) >= 2
+    mini_b2_pairs = []
+    for i in range(6):
+        ref_sid = real_o2_ids[i % len(real_o2_ids)]
+        ridx = corpus.id_to_index[ref_sid]
+        mini_b2_pairs.append(
+            {
+                "pair_id": f"syn_{i:05d}",
+                "fine_class": corpus.fine_classes[ridx],
+                "label": [int(v) for v in corpus.y[ridx].tolist()],
+            }
+        )
+
+    rr_res = build_real_resample_manifest(corpus, cg_split["train_ids"], b2_pairs=mini_b2_pairs, seed=42)
+    assert rr_res["qa_summary"]["actual_count"] == len(mini_b2_pairs)
+    rr_paths = save_real_resample_artifacts(rr_res, out_dir=proj["syn_dir"], mirror_to_repo=False)
+
+    checked = verify_real_resample_manifest(corpus, cg_split, rr_paths["pairs_jsonl"])
+    assert checked["num_pairs"] == len(mini_b2_pairs)
+
+    # Reject non-training source IDs (e.g. val or excluded_train)
+    bad_rr = tmp_path / "bad_rr.jsonl"
+    tampered = list(rr_res["pairs"])
+    tampered[0] = {**tampered[0], "source_id": cg_split["val_ids"][0]}
+    bad_rr.write_text("\n".join(json.dumps(r) for r in tampered) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="non-training"):
+        verify_real_resample_manifest(corpus, cg_split, bad_rr)
+
+    # Smoke train + evaluate B2_real_resample and verify exact draw logging
+    rr_cfg = json.loads((REPO_ROOT / "configs" / "B2_real_resample.json").read_text(encoding="utf-8"))
+    rr_cfg["data_path"] = str(proj["raw_npz"])
+    rr_cfg["split_path"] = str(proj["splits_dir"] / "comp_gen.json")
+    rr_cfg["pairs_path"] = str(rr_paths["pairs_jsonl"])
+    rr_cfg["batch_size"] = 16
+
+    res_rr = train(
+        rr_cfg,
+        max_steps_override=2,
+        eval_interval_override=2,
+        run_id_override="smoke_b2_rr",
+        device_override="cpu",
+    )
+    meta = res_rr["metadata"]
+    assert meta["status"] == "completed"
+    assert meta["augmentation_mode"] == "offline_real_resample_pool"
+    assert meta["generated_augmented_samples"] == len(mini_b2_pairs)
+    assert meta["total_pool_samples"] == len(cg_split["train_ids"]) + len(mini_b2_pairs)
+    assert meta["raw_samples_drawn_total"] + meta["augmented_samples_drawn_total"] == 32
+
+    ev = evaluate_checkpoint(res_rr["checkpoint"], split_name="val", corpus=corpus, device="cpu", save_outputs=False)
+    assert ev["experiment_id"] == "B2_real_resample"
+    assert 0.0 <= ev["macro_ap"] <= 1.0

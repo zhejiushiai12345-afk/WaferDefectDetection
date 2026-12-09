@@ -373,7 +373,24 @@ def build_pairs(
 
 
 def compute_pairs_fingerprint(pairs: list[dict[str, Any]]) -> str:
-    """Compute canonical OS-independent 16-char SHA-256 fingerprint over ordered synthetic/soft-mix pair records."""
+    """Compute canonical OS-independent 16-char SHA-256 fingerprint over ordered synthetic/resample pair records."""
+    if pairs and pairs[0].get("mode") == "real_resample":
+        canonical_real = [
+            [
+                str(r["pair_id"]),
+                "real_resample",
+                str(r["source_id"]),
+                str(r.get("matched_b2_pair_id", "")),
+                str(r["fine_class"]),
+                [int(v) for v in r["label"]],
+                str(r.get("mask_hash", "")),
+                int(r.get("seed", 0)),
+                int(r.get("slot_repeat_index", 0)),
+            ]
+            for r in pairs
+        ]
+        return hashlib.sha256(json.dumps(canonical_real, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
     if pairs and pairs[0].get("mode") in ("mixup", "cutmix"):
         canonical_soft = [
             [
@@ -1058,19 +1075,207 @@ def save_soft_mix_artifacts(
     }
 
 
+def build_real_resample_manifest(
+    corpus: WaferCorpus,
+    comp_gen_train_ids: list[str],
+    b2_pairs: list[dict[str, Any]],
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Build a slot-aligned real 2-mixed resampling manifest matching B2's exact 2,253 slots & 13-class quotas.
+
+    Draws strictly from real order-2 samples inside `comp_gen.train_ids` (never excluded_train, val, or test).
+    Draws without replacement inside each class whenever available_real >= quota; wraps with replacement only if
+    a class has fewer real samples than its quota, and explicitly records unique count and repeats per class.
+    """
+    rng = np.random.default_rng(seed)
+    train_id_set = set(comp_gen_train_ids)
+
+    real_two_by_fc: dict[str, list[int]] = defaultdict(list)
+    for sid in comp_gen_train_ids:
+        idx = corpus.id_to_index[sid]
+        order = int(corpus.orders[idx])
+        if order >= 3:
+            raise ValueError(f"High-order sample {sid} found inside comp_gen_train_ids!")
+        if order == 2:
+            fc = corpus.fine_classes[idx]
+            if fc in {f"{a}+{b}" for a, b in ALLOWED_TWO_MIX_COMBINATIONS}:
+                real_two_by_fc[fc].append(idx)
+
+    # Pre-shuffle available real order-2 wafers per fine class deterministically
+    shuffled_by_fc: dict[str, list[int]] = {}
+    for fc, idxs in sorted(real_two_by_fc.items()):
+        perm = rng.permutation(len(idxs))
+        shuffled_by_fc[fc] = [idxs[int(p)] for p in perm]
+
+    cursor_by_fc: dict[str, int] = defaultdict(int)
+    seen_counts_in_slots: dict[str, int] = defaultdict(int)
+    manifest: list[dict[str, Any]] = []
+
+    for i, b2_rec in enumerate(b2_pairs):
+        fc = str(b2_rec["fine_class"])
+        avail = shuffled_by_fc.get(fc, [])
+        if not avail:
+            raise ValueError(f"No real order-2 training samples found in comp_gen.train for fine_class='{fc}'")
+        c = cursor_by_fc[fc]
+        idx = avail[c % len(avail)]
+        cursor_by_fc[fc] = c + 1
+
+        sid = corpus.sample_ids[idx]
+        assert sid in train_id_set
+        rep_idx = seen_counts_in_slots[sid]
+        seen_counts_in_slots[sid] = rep_idx + 1
+
+        y_vec = [int(v) for v in corpus.y[idx].tolist()]
+        if y_vec != [int(v) for v in b2_rec["label"]]:
+            raise ValueError(f"Label mismatch aligning slot {i} ({fc}): {y_vec} vs {b2_rec['label']}")
+
+        manifest.append(
+            {
+                "pair_id": f"r2m_{i:05d}",
+                "mode": "real_resample",
+                "matched_b2_pair_id": str(b2_rec["pair_id"]),
+                "source_id": sid,
+                "fine_class": fc,
+                "label": y_vec,
+                "mask_hash": hash_wafer((corpus.wafers[idx] != 0).astype(np.uint8)),
+                "seed": seed,
+                "slot_repeat_index": rep_idx,
+            }
+        )
+
+    by_fc_stats: dict[str, dict[str, int]] = {}
+    for a, b in ALLOWED_TWO_MIX_COMBINATIONS:
+        fc = f"{a}+{b}"
+        fc_recs = [r for r in manifest if r["fine_class"] == fc]
+        uniq_ids = {r["source_id"] for r in fc_recs}
+        by_fc_stats[fc] = {
+            "available_real_in_comp_gen_train": len(real_two_by_fc.get(fc, [])),
+            "target_quota": len(fc_recs),
+            "unique_selected_in_slots": len(uniq_ids),
+            "extra_repeats_within_slots": len(fc_recs) - len(uniq_ids),
+        }
+
+    qa_summary = {
+        "mode": "real_resample",
+        "seed": seed,
+        "target_count": len(b2_pairs),
+        "actual_count": len(manifest),
+        "shortfall": int(len(b2_pairs) - len(manifest)),
+        "total_unique_selected_in_slots": len(seen_counts_in_slots),
+        "total_extra_repeats_within_slots": int(len(manifest) - len(seen_counts_in_slots)),
+        "note": (
+            "Each selected real order-2 wafer already appears once in the 9,011 raw comp_gen.train pool; "
+            "slot_repeat_index=0 means 1 copy in the 2,253 extra slots (2 copies total in the 11,264 combined pool)."
+        ),
+        "by_fine_class": by_fc_stats,
+        "pairs_fingerprint": compute_pairs_fingerprint(manifest),
+    }
+
+    return {
+        "pairs": manifest,
+        "pair_ids": [r["pair_id"] for r in manifest],
+        "qa_summary": qa_summary,
+    }
+
+
+def verify_real_resample_manifest(
+    corpus: WaferCorpus,
+    split_data: dict[str, Any],
+    pairs_path: str | Path,
+) -> dict[str, Any]:
+    """Strictly verify a B2_real_resample manifest against raw corpus & comp_gen.train (zero leakage)."""
+    pairs = load_pairs_manifest(pairs_path)
+    pair_ids = [str(r["pair_id"]) for r in pairs]
+    if len(set(pair_ids)) != len(pair_ids):
+        raise ValueError(f"Real-resample manifest '{pairs_path}' contains duplicate pair_id entries")
+
+    raw_train_set = set(split_data["train_ids"])
+    allowed_fcs = {f"{a}+{b}" for a, b in ALLOWED_TWO_MIX_COMBINATIONS}
+    for r in pairs:
+        if str(r.get("mode", "")).strip().lower() != "real_resample":
+            raise ValueError(
+                f"Real-resample record '{r.get('pair_id')}' mode='{r.get('mode')}' != 'real_resample'"
+            )
+        sid = str(r["source_id"])
+        if sid not in raw_train_set:
+            raise ValueError(f"Real-resample record '{r['pair_id']}' references non-training source '{sid}'")
+        idx = corpus.id_to_index[sid]
+        if int(corpus.orders[idx]) != 2:
+            raise ValueError(
+                f"Real-resample record '{r['pair_id']}' source '{sid}' has order={corpus.orders[idx]}, expected 2"
+            )
+        fc = corpus.fine_classes[idx]
+        if fc not in allowed_fcs or fc != str(r["fine_class"]):
+            raise ValueError(
+                f"Real-resample record '{r['pair_id']}' fine_class mismatch: manifest='{r['fine_class']}' vs corpus='{fc}'"
+            )
+        exp_y = [int(v) for v in corpus.y[idx].tolist()]
+        if [int(v) for v in r["label"]] != exp_y:
+            raise ValueError(f"Real-resample record '{r['pair_id']}' label mismatch against corpus")
+        if "mask_hash" in r and hash_wafer((corpus.wafers[idx] != 0).astype(np.uint8)) != str(r["mask_hash"]):
+            raise ValueError(f"Real-resample record '{r['pair_id']}' mask_hash mismatch against corpus")
+
+    pairs_fp = compute_pairs_fingerprint(pairs)
+    return {
+        "pairs": pairs,
+        "pairs_fingerprint": pairs_fp,
+        "synthetic_fingerprint": pairs_fp,
+        "num_pairs": len(pairs),
+    }
+
+
+def save_real_resample_artifacts(
+    result: dict[str, Any],
+    out_dir: Path | None = None,
+    dataset_fingerprint: str | None = None,
+    split_fingerprint: str | None = None,
+    b2_pairs_fingerprint: str | None = None,
+    mirror_to_repo: bool | None = None,
+) -> dict[str, Path]:
+    """Save `b2_real_resample_pairs.jsonl` & QA summary to Drive and mirror to repo `synthetic/`."""
+    drive_syn = out_dir or (get_drive_root(create=True) / "synthetic")
+    drive_syn.mkdir(parents=True, exist_ok=True)
+    should_mirror = (out_dir is None) if mirror_to_repo is None else mirror_to_repo
+    repo_syn = REPO_ROOT / "synthetic"
+
+    qa_doc = dict(result["qa_summary"])
+    if dataset_fingerprint:
+        qa_doc["dataset_fingerprint"] = dataset_fingerprint
+    if split_fingerprint:
+        qa_doc["split_fingerprint"] = split_fingerprint
+    if b2_pairs_fingerprint:
+        qa_doc["aligned_b2_pairs_fingerprint"] = b2_pairs_fingerprint
+
+    jsonl_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in result["pairs"]) + "\n"
+    qa_text = json.dumps(qa_doc, indent=2, ensure_ascii=False)
+
+    pairs_drive = drive_syn / "b2_real_resample_pairs.jsonl"
+    qa_drive = drive_syn / "b2_real_resample_qa_summary.json"
+    atomic_write_text(pairs_drive, jsonl_text)
+    atomic_write_text(qa_drive, qa_text)
+
+    if should_mirror and drive_syn.resolve() != repo_syn.resolve():
+        repo_syn.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(repo_syn / "b2_real_resample_pairs.jsonl", jsonl_text)
+        atomic_write_text(repo_syn / "b2_real_resample_qa_summary.json", qa_text)
+
+    return {"pairs_jsonl": pairs_drive, "qa_json": qa_drive}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Generate paired B2/B3 offline synthetic datasets or B4/B5 soft-mix manifests"
+        description="Generate paired B2/B3 offline synthetic datasets, B4/B5 soft-mix manifests, or B2_real_resample"
     )
     parser.add_argument(
         "--mode",
         type=str,
         default="union",
-        choices=["union", "mixup", "cutmix", "soft_all"],
-        help="Generation mode: 'union' (B2/B3), 'mixup' (B4), 'cutmix' (B5), or 'soft_all' (B4+B5)",
+        choices=["union", "mixup", "cutmix", "soft_all", "real_resample"],
+        help="Generation mode: 'union' (B2/B3), 'mixup' (B4), 'cutmix' (B5), 'soft_all' (B4+B5), or 'real_resample'",
     )
     parser.add_argument("--data", type=str, default="data/raw.npz")
     parser.add_argument("--split", type=str, default="splits/comp_gen.json")
+    parser.add_argument("--b2-pairs", type=str, default="synthetic/pairs.jsonl")
     parser.add_argument("--ratio", type=float, default=0.25)
     parser.add_argument("--max-area", type=int, default=1)
     parser.add_argument("--mixup-alpha", type=float, default=0.4)
@@ -1099,6 +1304,24 @@ def main() -> None:
             split_fingerprint=comp_gen["split_fingerprint"],
         )
         print("Saved paired synthetic pools:", {k: str(v) for k, v in paths.items()})
+        print("QA Summary:", json.dumps(res["qa_summary"], indent=2, ensure_ascii=False))
+        return
+
+    if args.mode == "real_resample":
+        b2_pairs = load_pairs_manifest(args.b2_pairs)
+        res = build_real_resample_manifest(
+            corpus,
+            comp_gen["train_ids"],
+            b2_pairs=b2_pairs,
+            seed=args.seed,
+        )
+        paths = save_real_resample_artifacts(
+            res,
+            dataset_fingerprint=corpus.dataset_fingerprint,
+            split_fingerprint=comp_gen["split_fingerprint"],
+            b2_pairs_fingerprint=compute_pairs_fingerprint(b2_pairs),
+        )
+        print("Saved real_resample manifest:", {k: str(v) for k, v in paths.items()})
         print("QA Summary:", json.dumps(res["qa_summary"], indent=2, ensure_ascii=False))
         return
 

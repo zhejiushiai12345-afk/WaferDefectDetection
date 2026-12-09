@@ -129,7 +129,9 @@ def expected_split_name_for_experiment(
         group_req = "comp_gen"
 
     aug_req: str | None = (
-        "comp_gen" if aug in ("union_direct", "union_denoised", "mixup", "cutmix") else None
+        "comp_gen"
+        if aug in ("union_direct", "union_denoised", "mixup", "cutmix", "real_resample")
+        else None
     )
 
     if group_req and aug_req and group_req != aug_req:

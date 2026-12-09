@@ -21,6 +21,7 @@ from torch.utils.data import DataLoader, Dataset
 from src import INPUT_SHAPE, LABEL_ORDER, NUM_CLASSES
 from src.augment import (
     reconstruct_soft_mix_sample,
+    verify_real_resample_manifest,
     verify_soft_mix_manifest,
     verify_synthetic_pool,
 )
@@ -114,6 +115,7 @@ SUPPORTED_AUGMENTATIONS: tuple[str, ...] = (
     "union_denoised",
     "mixup",
     "cutmix",
+    "real_resample",
 )
 
 
@@ -381,6 +383,25 @@ def train(
         pairs_fp = syn_check["pairs_fingerprint"]
         synthetic_fp = syn_check["synthetic_fingerprint"]
         augmentation_mode = "offline_union_pool"
+        target_aug = int(round(float(cfg.get("synthetic_ratio", 0.25)) * len(raw_train_ids)))
+        generated_aug = len(syn_wafers)
+    elif augmentation == "real_resample":
+        pairs_rel = cfg.get("pairs_path")
+        if not pairs_rel:
+            raise ValueError("Augmentation 'real_resample' requires 'pairs_path' in config")
+        real_check = verify_real_resample_manifest(
+            corpus=corpus,
+            split_data=split_data,
+            pairs_path=pairs_rel,
+        )
+        pairs_fp = real_check["pairs_fingerprint"]
+        synthetic_fp = real_check["synthetic_fingerprint"]
+        r_recs = real_check["pairs"]
+        r_idxs = [corpus.id_to_index[str(r["source_id"])] for r in r_recs]
+        syn_wafers = corpus.wafers[r_idxs]
+        syn_y = corpus.y[r_idxs]
+        syn_ids = [str(r["pair_id"]) for r in r_recs]
+        augmentation_mode = "offline_real_resample_pool"
         target_aug = int(round(float(cfg.get("synthetic_ratio", 0.25)) * len(raw_train_ids)))
         generated_aug = len(syn_wafers)
     elif augmentation in ("mixup", "cutmix"):

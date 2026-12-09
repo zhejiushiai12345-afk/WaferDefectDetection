@@ -1,0 +1,7 @@
+{
+  "version": "2.2",
+  "description": "Post-D6 diagnostic control queue: B2_real_resample replaces B2's 2,253 synthetic union slots with slot-aligned real order-2 wafers from comp_gen.train.",
+  "queue": [
+    {"experiment_id": "B2_real_resample", "config": "configs/B2_real_resample.json", "seed": 42, "commit": "HEAD", "status": "pending"}
+  ]
+}
