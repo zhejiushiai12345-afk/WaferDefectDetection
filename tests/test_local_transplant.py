@@ -12,17 +12,23 @@ from src.augment import (
     LOCAL_TRANSPLANT_ROLE_MAP,
     LOCAL_TRANSPLANT_SCRATCH_COMBOS,
     build_local_transplant_manifests,
+    compute_pairs_fingerprint,
     extract_center_candidate,
     extract_donut_candidate,
     extract_donor_foreground,
     extract_edge_loc_candidate,
     extract_edge_ring_candidate,
     extract_scratch_candidate,
+    load_pairs_manifest,
     local_transplant_mix,
     reconstruct_local_transplant_wafer,
     save_local_transplant_artifacts,
     verify_local_transplant_manifest,
 )
+from src.dataset import expected_split_name_for_experiment
+from src.evaluate import evaluate_checkpoint
+from src.paths import REPO_ROOT
+from src.train import train
 from tests.test_review_fixes import _build_mini_project
 
 
@@ -162,3 +168,106 @@ def test_build_save_verify_local_transplant_manifests_and_s5_verbatim_slice(tmp_
     tampered.write_text("\n".join(json.dumps(r) for r in bad_rows) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="hash mismatch"):
         verify_local_transplant_manifest(corpus, cg_split, tampered, expected_subset="s5")
+
+
+def test_stage2_train_smoke_split_binding_and_fingerprint_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = _build_mini_project(tmp_path)
+    monkeypatch.setenv("WAFER_DRIVE_DIR", str(tmp_path))
+    corpus = proj["corpus"]
+    cg_split = proj["cg_split"]
+
+    # Split binding checks
+    assert expected_split_name_for_experiment("B6_local_s5", "local_transplant_s5") == "comp_gen"
+    assert expected_split_name_for_experiment("B6_local_all13", "local_transplant_all13") == "comp_gen"
+    with pytest.raises(ValueError, match="Conflicting"):
+        expected_split_name_for_experiment("A1", "local_transplant_all13")
+
+    res = build_local_transplant_manifests(corpus, cg_split["train_ids"], ratio=0.25, seed=42)
+    saved = save_local_transplant_artifacts(
+        res,
+        out_dir=proj["syn_dir"],
+        dataset_fingerprint=corpus.dataset_fingerprint,
+        split_fingerprint=cg_split["split_fingerprint"],
+        mirror_to_repo=False,
+    )
+
+    # Verify pixel-exact shared S5 reconstruction across both verifiers
+    v13 = verify_local_transplant_manifest(corpus, cg_split, saved["local_transplant_all13_pairs"])
+    vs5 = verify_local_transplant_manifest(
+        corpus, cg_split, saved["local_transplant_s5_pairs"], expected_subset="s5"
+    )
+    all13_by_id = {pid: w for pid, w in zip(v13["pair_ids"], v13["wafers"])}
+    for pid, w_s5 in zip(vs5["pair_ids"], vs5["wafers"]):
+        assert np.array_equal(w_s5, all13_by_id[pid])
+
+    # Mismatched expected_pairs_fingerprint must block training upfront
+    bad_cfg = {
+        **proj["base_cfg"],
+        "experiment_id": "B6_local_s5",
+        "augmentation": "local_transplant_s5",
+        "pairs_path": str(saved["local_transplant_s5_pairs"]),
+        "expected_pairs_fingerprint": "0000000000000000",
+        "target_augmented_samples": vs5["num_pairs"],
+        "max_steps": 2,
+        "eval_interval": 1,
+    }
+    with pytest.raises(ValueError, match="pairs_fingerprint mismatch"):
+        train(bad_cfg, device_override="cpu")
+
+    # Smoke train & val-evaluate BOTH B6_local_s5 and B6_local_all13
+    for exp_id, aug, p_path, v_check in (
+        ("B6_local_s5", "local_transplant_s5", saved["local_transplant_s5_pairs"], vs5),
+        ("B6_local_all13", "local_transplant_all13", saved["local_transplant_all13_pairs"], v13),
+    ):
+        cfg = {
+            **proj["base_cfg"],
+            "experiment_id": exp_id,
+            "priority": "post_d6_local_transplant",
+            "augmentation": aug,
+            "synthetic_path": None,
+            "pairs_path": str(p_path),
+            "expected_pairs_fingerprint": v_check["pairs_fingerprint"],
+            "target_augmented_samples": v_check["num_pairs"],
+            "batch_size": 16,
+            "max_steps": 3,
+            "eval_interval": 3,
+        }
+        out = train(cfg, device_override="cpu")
+        meta = out["metadata"]
+        assert meta["pairs_fingerprint"] == v_check["pairs_fingerprint"]
+        assert meta["generated_augmented_samples"] == v_check["num_pairs"]
+        assert meta["target_augmented_samples"] == v_check["num_pairs"]
+        assert meta["augmented_shortfall"] == 0
+        assert meta["raw_samples_drawn_total"] + meta["augmented_samples_drawn_total"] == 48
+        ev = evaluate_checkpoint(out["checkpoint"], split_name="val", corpus=corpus, device="cpu")
+        assert ev["experiment_id"] == exp_id
+
+
+def test_frozen_repo_b6_configs_queue_and_manifests_align() -> None:
+    cfg_s5 = json.loads((REPO_ROOT / "configs" / "B6_local_s5.json").read_text(encoding="utf-8"))
+    cfg_13 = json.loads((REPO_ROOT / "configs" / "B6_local_all13.json").read_text(encoding="utf-8"))
+    cfg_b2 = json.loads((REPO_ROOT / "configs" / "B2.json").read_text(encoding="utf-8"))
+    queue_doc = json.loads((REPO_ROOT / "run_queue_local_transplant.json").read_text(encoding="utf-8"))
+
+    # Match B-group hyperparams strictly
+    for key in ("arch", "loss", "split_path", "seed", "batch_size", "lr", "weight_decay", "max_steps", "eval_interval", "weight_cap"):
+        assert cfg_s5[key] == cfg_b2[key]
+        assert cfg_13[key] == cfg_b2[key]
+
+    # Frozen Stage 1 manifest fingerprints & verbatim S5 subset alignment
+    p_13 = load_pairs_manifest(cfg_13["pairs_path"])
+    p_s5 = load_pairs_manifest(cfg_s5["pairs_path"])
+    assert len(p_13) == cfg_13["target_augmented_samples"] == 2253
+    assert len(p_s5) == cfg_s5["target_augmented_samples"] == 866
+    assert compute_pairs_fingerprint(p_13) == cfg_13["expected_pairs_fingerprint"] == "1dcd0ed3cd25a1f6"
+    assert compute_pairs_fingerprint(p_s5) == cfg_s5["expected_pairs_fingerprint"] == "c304434225138c73"
+    assert p_s5 == [r for r in p_13 if r["donor_class"] == "S"]
+
+    # Queue locks both candidates at seed=42
+    q_ids = [(e["experiment_id"], e["seed"], e["config"]) for e in queue_doc["queue"]]
+    assert q_ids == [
+        ("B6_local_s5", 42, "configs/B6_local_s5.json"),
+        ("B6_local_all13", 42, "configs/B6_local_all13.json"),
+    ]

@@ -216,6 +216,42 @@
   3. **冻结阈值阶段保持正向但增幅收窄**：`seed=43` 下 `thr+con` 仍为正净增（`9/4`, `+5` 张, `+2.50 pp`），但因 `P_LS_none` 拟合出极低阈值 `thr_S=0.050` 追平了 `FN_S`（均为 17），此阶段净增主要体现在 `FN_L` 减少（`8 → 3`）且单轮 `p=0.267` 不再单独显著。
   4. **范围边界不变**：两轮复验确认了 `L+S` 开发性代理任务上的收益并非单次训练偶然，但评估样本仍是同一批 200 张曾参与形态审计的真实 `L+S`，不能替代新的未见组合或独立高阶测试证据。
 
+---
+
+## 6. 诊断后改进方案：13 组合局部前景移植（阶段 1 审计与阶段 2 预登记）
+
+> **核心目标**：在不增加任何真实训练数据、保持原 `comp_gen` 划分（9,011 真实训练图）与 2,130 步预算不变的前提下，验证“保留宿主背景 + 原坐标局部前景移植”能否在未见三、四阶测试集（`n=1,700`）上超越现有最优低阶基线（尤其是真实二阶重采样 `B2_real_resample` 的 **83.00%**）。
+> **归因边界声明**：新方案修正了旧 `synthetic/pairs.jsonl` 中每类 `class_b` 仅复用 12 张源图的 `ib_perm[:12]` 缺陷；因此新模型相对旧 B2/B3 的差异同时包含**配对多样性提升**与**局部前景移植**两项因素，而**主比较对象锁定为与全 13 组合同配额、同预算且独立源图充分的 `B2_real_resample`**。所有后续训练均独立登记在 `results/diagnostic_registry.json`（标记为诊断后改进实验），不修改 `results/frozen_registry.json`。
+
+### 6.1 阶段 1 零 GPU 审计结果（仅 `comp_gen.train`，已冻结）
+
+> 复现脚本：[local_transplant_audit.py](file:///c:/Users/Dave/Desktop/课程ai辅助制造/WaferDefectDetection/scripts/local_transplant_audit.py)｜产出清单：`synthetic/local_transplant_all13_pairs.jsonl`（2,253 对，指纹 `1dcd0ed3cd25a1f6`）、`synthetic/local_transplant_s5_pairs.jsonl`（866 对原样子集，指纹 `c304434225138c73`）｜QA 表：`results/error_analysis/local_transplant_{pair_diversity,extraction_qa,combo_summary}.csv`｜目检拼图：`results/error_analysis/local_transplant_gallery_{typical_13,min_net_13,max_overlap_13,edge_cases}.png`（均已镜像至 Google Drive）。
+
+- **供体—宿主分工（5 套供体规则覆盖 13 组合，`L` 恒为宿主，原坐标不平移）**：
+  - 5 种含 `S` 组合（`C+S, D+S, EL+S, ER+S, L+S`）：`S` 供体（完全沿用冻结的 `extract_scratch_candidate`，零调参）→ 另一类宿主；
+  - `C+EL, C+ER, C+L`：`C` 供体 → 另一类宿主；`D+EL, D+ER, D+L`：`D` 供体 → 另一类宿主；`EL+L, ER+L`：`EL / ER` 供体 → `L` 宿主。
+- **配对多样性实测**：全部 13 类组内实现 **100% 一对一零复用**（每类独立宿主 = 独立供体 = 173 或 174，组内最大复用 = `1`）；跨 13 类全局独立源图数为 `C:696/696`、`D:692/692`、`EL:693/693`、`ER:693/693`（全局最大复用均 = `1`），`L:800/866`、`S:506/866`（严格同掩膜全量用满，全局最大复用 = `2`，对比旧清单 59 张独立 `S` 显著提升）。
+- **同源对整图 OR vs 局部移植形态汇总（2,253 对完全同源对）**：
+  - `ALL_13`（2,253 对）：真实二阶 `fail_ratio = 30.52%`，同源对整图 OR 飙升至 `44.00%`（6 特征源图不重叠判别 `AUC = 0.9976`），局部移植回落至 **`31.37%`**（`AUC = 0.5574`）；
+  - `S5_SCRATCH`（866 对）：真实 `27.66%` vs 同对整图 OR `41.55%`（`AUC = 1.0000`）vs 局部移植 **`28.70%`**（`AUC = 0.5712`）；
+  - `NON_S8`（1,387 对）：真实 `32.30%` vs 同对整图 OR `45.53%`（`AUC = 0.9973`）vs 局部移植 **`33.03%`**（`AUC = 0.6022`）。
+- **提取保真与保留难例审计记录**：
+  - 新增四类供体（1,387 对）零回退、零 `overlap >= 50%`；`D` 全部 519 对与 `ER` 全部 173 对绕环心 12 扇区覆盖率均为 `12/12`（无断环截弧）；
+  - 全池仅 3 对（0.13%）触发 `S` 回退（均经目检合格）；仅 **5 对（占全池 0.22%，占 `L+S` 本类 2.9% = 5/173）** 存在 `overlap >= 60%`，全部位于 `L+S`（最极端两对 `lt13_02114` 重叠 74.5%/+13px、`lt13_02122` 重叠 71.2%/+17px 划痕明显偏弱，而同超 60% 的 `lt13_02208` 仍净增 34px）。因重叠率不能单独作为标签失真分界，本轮经人工审定**保留该 5 对并在 QA 中标记为难例**，直接冻结清单进入阶段 2。
+
+### 6.2 阶段 2 冻结训练与评估协议（开跑前定稿，双候选同步评估）
+
+| 候选实验 ID | 配置文件 | 增强清单（固定指纹） | 合成样本数 / 混合池占比 | 训练预算与选模规则 |
+|---|---|---|---|---|
+| **`B6_local_s5`** | [B6_local_s5.json](file:///c:/Users/Dave/Desktop/课程ai辅助制造/WaferDefectDetection/configs/B6_local_s5.json) | `local_transplant_s5_pairs.jsonl` (`c304434225138c73`) | `866` 对 / `8.77%`（`9,011 + 866`） | ResNet-18, `weighted_bce`（权重仅由 9,011 真实图计算）, `seed=42`, `2,130` 步, `eval_interval=71`, `comp_gen.val` Macro-AP 选模并冻结阈值 |
+| **`B6_local_all13`** | [B6_local_all13.json](file:///c:/Users/Dave/Desktop/课程ai辅助制造/WaferDefectDetection/configs/B6_local_all13.json) | `local_transplant_all13_pairs.jsonl` (`1dcd0ed3cd25a1f6`) | `2,253` 对 / `20.00%`（`9,011 + 2,253`） | 同上（与 `B2/B3/B2_real_resample` 池容量与步数完全对齐，且共享 866 对 `S` 像素完全一致） |
+
+- **队列与评估脚本**：训练队列冻结于 [run_queue_local_transplant.json](file:///c:/Users/Dave/Desktop/课程ai辅助制造/WaferDefectDetection/run_queue_local_transplant.json)；统一评估脚本 [eval_local_transplant.py](file:///c:/Users/Dave/Desktop/课程ai辅助制造/WaferDefectDetection/scripts/eval_local_transplant.py) 强制要求 `B6_local_s5` 与 `B6_local_all13` 均完成并登记于 `results/diagnostic_registry.json` 后再同时评估 `standard.test`。
+- **预登记主判据与阶段 4 复验门槛**：
+  - **主比较**：`B6_local_all13` vs `B2_real_resample`；**主指标**：1,700 张三、四阶晶圆在 `val_threshold+constraint` 下的 EMR；同时报告 `raw@0.5`、四阶子集（`n=400`）、含 `S` / 非 `S` 高阶子集、实际增强抽中次数，以及相对 `B2_real_resample / B1 / B4 / B2 / B3` 的逐张纠正/倒退/净增与精确 McNemar p 值。
+  - **阶段 4 启动门槛**：仅当 `B6_local_all13` 在 `seed=42` 上超过 `83.00%` 时，启动 `seed=43` 对 `B6_local_all13` 与 `B2_real_resample` 的同条件成对复验（单次过线不足以直接宣称优于基线，需结合纠正/倒退数与双种子方向共同判定）；若整体未过线，则仅在含 `S` 子集确有稳健收益时如实定位为划痕专项增强。
+
+
 
 
 

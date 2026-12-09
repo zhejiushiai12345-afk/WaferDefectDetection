@@ -22,6 +22,7 @@ from src import INPUT_SHAPE, LABEL_ORDER, NUM_CLASSES
 from src.augment import (
     reconstruct_proxy_ls_wafer,
     reconstruct_soft_mix_sample,
+    verify_local_transplant_manifest,
     verify_proxy_ls_manifest,
     verify_real_resample_manifest,
     verify_soft_mix_manifest,
@@ -121,6 +122,8 @@ SUPPORTED_AUGMENTATIONS: tuple[str, ...] = (
     "proxy_full_or",
     "proxy_local_or",
     "proxy_random_or",
+    "local_transplant_s5",
+    "local_transplant_all13",
 )
 
 
@@ -418,6 +421,31 @@ def train(
         syn_ids = [str(r["pair_id"]) for r in p_recs]
         augmentation_mode = f"offline_{augmentation}_pool"
         target_aug = int(cfg.get("target_augmented_samples", len(p_recs)))
+        generated_aug = len(syn_wafers)
+    elif augmentation in ("local_transplant_s5", "local_transplant_all13"):
+        pairs_rel = cfg.get("pairs_path")
+        if not pairs_rel:
+            raise ValueError(f"Augmentation '{augmentation}' requires 'pairs_path' in config")
+        expected_subset = "s5" if augmentation == "local_transplant_s5" else None
+        lt_check = verify_local_transplant_manifest(
+            corpus=corpus,
+            split_data=split_data,
+            pairs_path=pairs_rel,
+            expected_subset=expected_subset,
+        )
+        exp_fp = cfg.get("expected_pairs_fingerprint")
+        if exp_fp and str(lt_check["pairs_fingerprint"]) != str(exp_fp):
+            raise ValueError(
+                f"Frozen pairs_fingerprint mismatch for '{exp_id}': "
+                f"expected={exp_fp}, got={lt_check['pairs_fingerprint']}"
+            )
+        pairs_fp = lt_check["pairs_fingerprint"]
+        synthetic_fp = lt_check["synthetic_fingerprint"]
+        syn_wafers = lt_check["wafers"]
+        syn_y = lt_check["y"]
+        syn_ids = lt_check["pair_ids"]
+        augmentation_mode = f"offline_{augmentation}_pool"
+        target_aug = int(cfg.get("target_augmented_samples", len(syn_wafers)))
         generated_aug = len(syn_wafers)
     elif augmentation == "real_resample":
         pairs_rel = cfg.get("pairs_path")

@@ -131,7 +131,15 @@ def expected_split_name_for_experiment(
         group_req = "proxy_ls"
 
     aug_req: str | None = None
-    if aug in ("union_direct", "union_denoised", "mixup", "cutmix", "real_resample"):
+    if aug in (
+        "union_direct",
+        "union_denoised",
+        "mixup",
+        "cutmix",
+        "real_resample",
+        "local_transplant_s5",
+        "local_transplant_all13",
+    ):
         aug_req = "comp_gen"
     elif aug in ("proxy_full_or", "proxy_local_or", "proxy_random_or"):
         aug_req = "proxy_ls"
