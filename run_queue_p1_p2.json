@@ -1,0 +1,11 @@
+{
+  "version": "2.2",
+  "description": "Approved P1/P2 extension GPU run queue for Colab execution (A3, A4, B4, A5, B5).",
+  "queue": [
+    {"experiment_id": "A3", "config": "configs/A3.json", "seed": 42, "commit": "HEAD", "status": "pending"},
+    {"experiment_id": "A4", "config": "configs/A4.json", "seed": 42, "commit": "HEAD", "status": "pending"},
+    {"experiment_id": "B4", "config": "configs/B4.json", "seed": 42, "commit": "HEAD", "status": "pending"},
+    {"experiment_id": "A5", "config": "configs/A5.json", "seed": 42, "commit": "HEAD", "status": "pending"},
+    {"experiment_id": "B5", "config": "configs/B5.json", "seed": 42, "commit": "HEAD", "status": "pending"}
+  ]
+}

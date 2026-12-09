@@ -104,6 +104,35 @@ def recover_best_snapshot(run_dir: str | Path) -> dict[str, Any]:
     return index_doc
 
 
+SUPPORTED_AUGMENTATIONS: tuple[str, ...] = (
+    "none",
+    "union_direct",
+    "union_denoised",
+    "mixup",
+    "cutmix",
+)
+
+
+def _is_legal_low_order_mix_pair(
+    y_i: torch.Tensor,
+    y_j: torch.Tensor,
+    valid_i: torch.Tensor,
+    valid_j: torch.Tensor,
+) -> bool:
+    """Enforce identical valid wafer mask and legal low-order union support <= 2 (SPEC v2.2 §6)."""
+    if not torch.equal(valid_i, valid_j):
+        return False
+    union_y = ((y_i >= 0.5) | (y_j >= 0.5)).float()
+    support = int(union_y.sum().item())
+    if support > 2:
+        return False
+    if support > 1 and (union_y[5] > 0.5 or union_y[7] > 0.5):
+        return False
+    if (union_y[0] > 0.5 and union_y[1] > 0.5) or (union_y[2] > 0.5 and union_y[3] > 0.5):
+        return False
+    return True
+
+
 def _mixup_batch(
     x: torch.Tensor, y: torch.Tensor, rng: np.random.Generator, alpha: float = 0.4
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -123,20 +152,63 @@ def _mixup_batch(
         j = int(perm[i])
         if i == j:
             continue
-        # Enforce identical valid mask & legal low-order support <= 2 without NF/R co-occurrence
-        if not torch.equal(valid_masks[i], valid_masks[j]):
-            continue
-        union_y = ((y[i] >= 0.5) | (y[j] >= 0.5)).float()
-        support = int(union_y.sum().item())
-        if support > 2:
-            continue
-        if support > 1 and (union_y[5] > 0.5 or union_y[7] > 0.5):
-            continue
-        if (union_y[0] > 0.5 and union_y[1] > 0.5) or (union_y[2] > 0.5 and union_y[3] > 0.5):
+        if not _is_legal_low_order_mix_pair(y[i], y[j], valid_masks[i], valid_masks[j]):
             continue
         lam = float(rng.beta(alpha, alpha))
         x_out[i] = lam * x[i] + (1.0 - lam) * x[j]
         y_out[i] = lam * y[i] + (1.0 - lam) * y[j]
+    return x_out, y_out
+
+
+def _cutmix_batch(
+    x: torch.Tensor, y: torch.Tensor, rng: np.random.Generator, alpha: float = 1.0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Optional P2 low-order CutMix constrained to compatible masks and <=2 active labels (SPEC v2.2 §6).
+
+    Samples a rectangle via `Beta(alpha, alpha)` (default Beta(1, 1)), replaces pixels strictly inside
+    the valid wafer region (`x[:, 0] < 0.5`), and mixes labels by actual replaced valid-die area ratio.
+    """
+    bsz = x.size(0)
+    if bsz < 2:
+        return x, y
+    _, _, h, w = x.shape
+    x_out = x.clone()
+    y_out = y.clone()
+    valid_masks = x[:, 0] < 0.5
+    perm = rng.permutation(bsz)
+    for i in range(bsz):
+        j = int(perm[i])
+        if i == j:
+            continue
+        if not _is_legal_low_order_mix_pair(y[i], y[j], valid_masks[i], valid_masks[j]):
+            continue
+        valid_area = int(valid_masks[i].sum().item())
+        if valid_area <= 0:
+            continue
+
+        lam_raw = float(rng.beta(alpha, alpha))
+        cut_ratio = math.sqrt(max(0.0, 1.0 - lam_raw))
+        cut_h = max(1, int(round(h * cut_ratio)))
+        cut_w = max(1, int(round(w * cut_ratio)))
+        cy = int(rng.integers(0, h))
+        cx = int(rng.integers(0, w))
+        y1 = max(0, cy - cut_h // 2)
+        y2 = min(h, cy + (cut_h - cut_h // 2))
+        x1 = max(0, cx - cut_w // 2)
+        x2 = min(w, cx + (cut_w - cut_w // 2))
+        if y2 <= y1 or x2 <= x1:
+            continue
+
+        box_mask = torch.zeros((h, w), dtype=torch.bool, device=x.device)
+        box_mask[y1:y2, x1:x2] = True
+        replace_mask = box_mask & valid_masks[i]
+        replaced_area = int(replace_mask.sum().item())
+        if replaced_area <= 0:
+            continue
+
+        x_out[i, :, replace_mask] = x[j, :, replace_mask]
+        lam_eff = 1.0 - (replaced_area / float(valid_area))
+        y_out[i] = lam_eff * y[i] + (1.0 - lam_eff) * y[j]
     return x_out, y_out
 
 
@@ -164,7 +236,13 @@ def train(
     max_steps = int(cfg["max_steps"])
     eval_interval = max(1, int(cfg.get("eval_interval", max(1, max_steps // 10))))
     weight_cap = float(cfg.get("weight_cap", 15.0))
-    augmentation = str(cfg.get("augmentation", "none"))
+    augmentation = str(cfg.get("augmentation", "none")).strip().lower()
+    if augmentation not in SUPPORTED_AUGMENTATIONS:
+        raise ValueError(
+            f"Unsupported augmentation '{augmentation}'. Expected one of {SUPPORTED_AUGMENTATIONS}"
+        )
+    mixup_alpha = float(cfg.get("mixup_alpha", 0.4))
+    cutmix_alpha = float(cfg.get("cutmix_alpha", 1.0))
 
     seed_everything(seed)
     rng = np.random.default_rng(seed)
@@ -454,7 +532,9 @@ def train(
                 break
             model.train()
             if augmentation == "mixup":
-                x_b, y_b = _mixup_batch(x_b, y_b, rng)
+                x_b, y_b = _mixup_batch(x_b, y_b, rng, alpha=mixup_alpha)
+            elif augmentation == "cutmix":
+                x_b, y_b = _cutmix_batch(x_b, y_b, rng, alpha=cutmix_alpha)
 
             x_b = x_b.to(dev)
             y_b = y_b.to(dev)
