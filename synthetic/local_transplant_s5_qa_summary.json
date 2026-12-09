@@ -1,0 +1,134 @@
+{
+  "mode": "local_transplant",
+  "subset": "s5_scratch_only",
+  "seed": 42,
+  "ratio_relative_to_real_train": 0.096105,
+  "share_of_mixed_pool": 0.087678,
+  "target_count": 866,
+  "actual_count": 866,
+  "shortfall": 0,
+  "total_fallback_count": 3,
+  "pairs_fingerprint": "c304434225138c73",
+  "global_source_diversity_by_class": {
+    "C": {
+      "total_slots": 174,
+      "unique_sources": 174,
+      "max_global_reuse": 1
+    },
+    "D": {
+      "total_slots": 173,
+      "unique_sources": 173,
+      "max_global_reuse": 1
+    },
+    "EL": {
+      "total_slots": 173,
+      "unique_sources": 173,
+      "max_global_reuse": 1
+    },
+    "ER": {
+      "total_slots": 173,
+      "unique_sources": 173,
+      "max_global_reuse": 1
+    },
+    "L": {
+      "total_slots": 173,
+      "unique_sources": 173,
+      "max_global_reuse": 1
+    },
+    "S": {
+      "total_slots": 866,
+      "unique_sources": 506,
+      "max_global_reuse": 2
+    }
+  },
+  "by_fine_class": {
+    "C+S": {
+      "host_class": "C",
+      "donor_class": "S",
+      "count": 174,
+      "unique_hosts": 174,
+      "unique_donors": 174,
+      "max_host_reuse_in_combo": 1,
+      "max_donor_reuse_in_combo": 1,
+      "extracted_median": 73.0,
+      "net_added_median": 58.0,
+      "net_added_min": 30,
+      "overlap_ratio_median": 0.1918,
+      "overlap_ratio_max": 0.3091,
+      "fallback_count": 1,
+      "skip_zero_net": 0,
+      "skip_dup_hash": 0
+    },
+    "D+S": {
+      "host_class": "D",
+      "donor_class": "S",
+      "count": 173,
+      "unique_hosts": 173,
+      "unique_donors": 173,
+      "max_host_reuse_in_combo": 1,
+      "max_donor_reuse_in_combo": 1,
+      "extracted_median": 73.0,
+      "net_added_median": 58.0,
+      "net_added_min": 28,
+      "overlap_ratio_median": 0.209,
+      "overlap_ratio_max": 0.5312,
+      "fallback_count": 0,
+      "skip_zero_net": 0,
+      "skip_dup_hash": 0
+    },
+    "EL+S": {
+      "host_class": "EL",
+      "donor_class": "S",
+      "count": 173,
+      "unique_hosts": 173,
+      "unique_donors": 173,
+      "max_host_reuse_in_combo": 1,
+      "max_donor_reuse_in_combo": 1,
+      "extracted_median": 72.0,
+      "net_added_median": 56.0,
+      "net_added_min": 23,
+      "overlap_ratio_median": 0.2375,
+      "overlap_ratio_max": 0.5106,
+      "fallback_count": 1,
+      "skip_zero_net": 0,
+      "skip_dup_hash": 0
+    },
+    "ER+S": {
+      "host_class": "ER",
+      "donor_class": "S",
+      "count": 173,
+      "unique_hosts": 173,
+      "unique_donors": 173,
+      "max_host_reuse_in_combo": 1,
+      "max_donor_reuse_in_combo": 1,
+      "extracted_median": 73.0,
+      "net_added_median": 53.0,
+      "net_added_min": 24,
+      "overlap_ratio_median": 0.2754,
+      "overlap_ratio_max": 0.5231,
+      "fallback_count": 1,
+      "skip_zero_net": 0,
+      "skip_dup_hash": 0
+    },
+    "L+S": {
+      "host_class": "L",
+      "donor_class": "S",
+      "count": 173,
+      "unique_hosts": 173,
+      "unique_donors": 173,
+      "max_host_reuse_in_combo": 1,
+      "max_donor_reuse_in_combo": 1,
+      "extracted_median": 73.0,
+      "net_added_median": 54.0,
+      "net_added_min": 13,
+      "overlap_ratio_median": 0.2268,
+      "overlap_ratio_max": 0.7451,
+      "fallback_count": 0,
+      "skip_zero_net": 0,
+      "skip_dup_hash": 0
+    }
+  },
+  "parent_all13_pairs_fingerprint": "1dcd0ed3cd25a1f6",
+  "dataset_fingerprint": "fedda62cc26cdb67",
+  "split_fingerprint": "4bc5da55f847e321"
+}

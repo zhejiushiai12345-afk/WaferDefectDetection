@@ -19,7 +19,13 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.ndimage import label as cc_label
+from scipy.ndimage import (
+    binary_closing,
+    binary_dilation,
+    convolve,
+    distance_transform_edt,
+    label as cc_label,
+)
 
 from src import LABEL_ORDER, NUM_CLASSES, WAFER_SHAPE
 from src.dataset import (
@@ -46,6 +52,30 @@ ALLOWED_TWO_MIX_COMBINATIONS: tuple[tuple[str, str], ...] = tuple(
 )
 # Sanity check: C(6,2) - 2 = 13 valid two-mixed classes
 assert len(ALLOWED_TWO_MIX_COMBINATIONS) == 13
+
+# Fixed host-donor role map for 13-combo local foreground transplantation (`L` always host, `S` always donor)
+LOCAL_TRANSPLANT_ROLE_MAP: dict[str, tuple[str, str]] = {
+    "C+S": ("C", "S"),
+    "D+S": ("D", "S"),
+    "EL+S": ("EL", "S"),
+    "ER+S": ("ER", "S"),
+    "L+S": ("L", "S"),
+    "C+EL": ("EL", "C"),
+    "C+ER": ("ER", "C"),
+    "C+L": ("L", "C"),
+    "D+EL": ("EL", "D"),
+    "D+ER": ("ER", "D"),
+    "D+L": ("L", "D"),
+    "EL+L": ("L", "EL"),
+    "ER+L": ("L", "ER"),
+}
+assert set(LOCAL_TRANSPLANT_ROLE_MAP.keys()) == {f"{a}+{b}" for a, b in ALLOWED_TWO_MIX_COMBINATIONS}
+LOCAL_TRANSPLANT_SCRATCH_COMBOS: tuple[str, ...] = ("C+S", "D+S", "EL+S", "ER+S", "L+S")
+
+_STRUCT4 = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=int)
+_STRUCT8 = np.ones((3, 3), dtype=int)
+_KERNEL3 = np.ones((3, 3), dtype=np.float32)
+_KERNEL5 = np.ones((5, 5), dtype=np.float32)
 
 
 def is_legal_two_mix_pair(cls_a: str, cls_b: str) -> tuple[bool, str]:
@@ -374,6 +404,28 @@ def build_pairs(
 
 def compute_pairs_fingerprint(pairs: list[dict[str, Any]]) -> str:
     """Compute canonical OS-independent 16-char SHA-256 fingerprint over ordered synthetic/resample pair records."""
+    if pairs and pairs[0].get("mode") == "local_transplant":
+        canonical_lt = [
+            [
+                str(r["pair_id"]),
+                "local_transplant",
+                str(r["host_id"]),
+                str(r["donor_id"]),
+                str(r["host_class"]),
+                str(r["donor_class"]),
+                str(r["fine_class"]),
+                [int(v) for v in r["label"]],
+                str(r.get("mask_hash", "")),
+                int(r.get("seed", 0)),
+                int(r["extracted_pixels"]),
+                int(r["net_added_pixels"]),
+                int(r["overlap_pixels"]),
+                str(r["local_wafer_hash"]),
+            ]
+            for r in pairs
+        ]
+        return hashlib.sha256(json.dumps(canonical_lt, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
     if pairs and pairs[0].get("mode") == "proxy_ls":
         canonical_proxy = [
             [
@@ -1719,6 +1771,933 @@ def save_proxy_ls_artifacts(
     }
 
 
+def _local_morphology_fields(valid: np.ndarray, fails: np.ndarray) -> dict[str, Any]:
+    """Compute local 3x3/5x5 densities, normalized radius from valid centroid, boundary EDT, and polar angle."""
+    f_f = fails.astype(np.float32)
+    v_f = valid.astype(np.float32)
+    nbr3 = convolve(f_f, _KERNEL3, mode="constant", cval=0.0)
+    val3 = np.maximum(convolve(v_f, _KERNEL3, mode="constant", cval=0.0), 1.0)
+    dens3 = nbr3 / val3
+    nbr5 = convolve(f_f, _KERNEL5, mode="constant", cval=0.0)
+    val5 = np.maximum(convolve(v_f, _KERNEL5, mode="constant", cval=0.0), 1.0)
+    dens5 = nbr5 / val5
+
+    vy, vx = np.where(valid)
+    cy = float(vy.mean()) if len(vy) else (valid.shape[0] - 1) / 2.0
+    cx = float(vx.mean()) if len(vx) else (valid.shape[1] - 1) / 2.0
+    yy, xx = np.mgrid[0 : valid.shape[0], 0 : valid.shape[1]]
+    rr = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+    rmax = max(float(rr[valid].max()) if len(vy) else 1.0, 1.0)
+    rn = rr / rmax
+    edt = distance_transform_edt(valid)
+    theta = np.arctan2(yy - cy, xx - cx)
+    return {
+        "nbr3": nbr3,
+        "dens3": dens3,
+        "dens5": dens5,
+        "rr": rr,
+        "rn": rn,
+        "rmax": rmax,
+        "edt": edt,
+        "theta": theta,
+        "cy": cy,
+        "cx": cx,
+        "yy": yy,
+        "xx": xx,
+    }
+
+
+def extract_center_candidate(wafer_c: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
+    """Extract an estimated Center ('C') foreground disk from a single-defect donor wafer.
+
+    Uses central normalized-radius prior + dense 3x3/5x5 core + tight 1-px boundary recovery
+    strictly inside `fails` to separate the compact central disk from uniform background speckle.
+    """
+    valid = wafer_c != 0
+    fails = (wafer_c == 2) & valid
+    if not fails.any():
+        return np.zeros_like(fails, dtype=bool), {
+            "donor_class": "C",
+            "extracted_pixels": 0,
+            "core_pixels": 0,
+            "num_components": 0,
+            "used_fallback": True,
+        }
+
+    f = _local_morphology_fields(valid, fails)
+    nbr3, dens5, rn, cy, cx, rmax = f["nbr3"], f["dens5"], f["rn"], f["cy"], f["cx"], f["rmax"]
+    zone = valid & (rn <= 0.65)
+    core = fails & zone & (nbr3 >= 5.0) & (dens5 >= 0.40)
+    cc, ncc = cc_label(core, structure=_STRUCT4)
+
+    used_fallback = False
+    chosen_core = np.zeros_like(fails, dtype=bool)
+    if ncc > 0:
+        sizes = np.bincount(cc.ravel())[1:]
+        cands: list[tuple[float, int]] = []
+        for cid in np.where(sizes >= 6)[0] + 1:
+            m = cc == cid
+            pts = np.argwhere(m)
+            rc = float(np.hypot(pts[:, 0].mean() - cy, pts[:, 1].mean() - cx) / rmax)
+            if rc <= 0.48:
+                score = float(m.sum()) / (1.0 + 3.0 * rc)
+                cands.append((score, int(cid)))
+        if cands:
+            cands.sort(reverse=True)
+            chosen_core = cc == cands[0][1]
+
+    if not chosen_core.any():
+        used_fallback = True
+        core2 = fails & valid & (rn <= 0.55) & (nbr3 >= 4.0)
+        cc2, ncc2 = cc_label(core2, structure=_STRUCT8)
+        if ncc2 > 0:
+            sizes2 = np.bincount(cc2.ravel())[1:]
+            chosen_core = cc2 == (int(np.argmax(sizes2)) + 1)
+        else:
+            cc3, ncc3 = cc_label(fails & valid & (rn <= 0.50), structure=_STRUCT8)
+            if ncc3 > 0:
+                sizes3 = np.bincount(cc3.ravel())[1:]
+                chosen_core = cc3 == (int(np.argmax(sizes3)) + 1)
+            else:
+                cc4, ncc4 = cc_label(fails, structure=_STRUCT8)
+                if ncc4 > 0:
+                    sizes4 = np.bincount(cc4.ravel())[1:]
+                    chosen_core = cc4 == (int(np.argmax(sizes4)) + 1)
+
+    out = chosen_core | (binary_dilation(chosen_core, structure=_STRUCT4) & fails & zone & (nbr3 >= 4.0))
+    out_nbr = convolve(out.astype(np.float32), _KERNEL3, mode="constant", cval=0.0)
+    out = (out | (fails & zone & (out_nbr >= 3.0) & (nbr3 >= 4.0))) & fails
+    return out, {
+        "donor_class": "C",
+        "extracted_pixels": int(out.sum()),
+        "core_pixels": int(chosen_core.sum()),
+        "num_components": 1 if out.any() else 0,
+        "used_fallback": used_fallback,
+    }
+
+
+def extract_donut_candidate(wafer_d: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
+    """Extract an estimated Donut ('D') annular ring from a single-defect donor wafer.
+
+    Retains multi-component dense arcs sharing the ring's radial band (relative to the estimated
+    ring center) so broken/gapped donuts are preserved intact rather than truncated to one arc.
+    """
+    valid = wafer_d != 0
+    fails = (wafer_d == 2) & valid
+    if not fails.any():
+        return np.zeros_like(fails, dtype=bool), {
+            "donor_class": "D",
+            "extracted_pixels": 0,
+            "num_components": 0,
+            "ang_cov12": 0,
+            "used_fallback": True,
+        }
+
+    f = _local_morphology_fields(valid, fails)
+    nbr3, dens5, rn, cy, cx, rmax, yy, xx = (
+        f["nbr3"],
+        f["dens5"],
+        f["rn"],
+        f["cy"],
+        f["cx"],
+        f["rmax"],
+        f["yy"],
+        f["xx"],
+    )
+    zone = valid & (rn <= 0.84)
+    core = fails & zone & ((nbr3 >= 6.0) | ((nbr3 >= 5.0) & (dens5 >= 0.44)))
+    cc, ncc = cc_label(core, structure=_STRUCT8)
+
+    used_fallback = False
+    chosen_core = np.zeros_like(fails, dtype=bool)
+    n_arcs = 0
+    if ncc > 0:
+        sizes = np.bincount(cc.ravel())[1:]
+        cands: list[dict[str, Any]] = []
+        for cid in np.where(sizes >= 6)[0] + 1:
+            m = cc == cid
+            mean_r = float(rn[m].mean())
+            if mean_r <= 0.76:
+                cands.append(
+                    {
+                        "cid": int(cid),
+                        "size": int(m.sum()),
+                        "mask": m,
+                        "mean_d5": float(dens5[m].mean()),
+                    }
+                )
+        if cands:
+            cands.sort(key=lambda d: d["size"], reverse=True)
+            primary = cands[0]
+            seed_mask = primary["mask"].copy()
+            for c in cands[1:]:
+                if c["size"] >= 15 and c["mean_d5"] >= 0.48:
+                    seed_mask |= c["mask"]
+
+            sy, sx = np.where(seed_mask)
+            ang = np.arctan2(sy - cy, sx - cx)
+            ang_bins = np.histogram(ang, bins=12, range=(-np.pi, np.pi))[0]
+            if int((ang_bins > 0).sum()) >= 7:
+                rcy = 0.5 * (float(sy.min()) + float(sy.max()))
+                rcx = 0.5 * (float(sx.min()) + float(sx.max()))
+                if float(np.hypot(rcy - cy, rcx - cx)) > 5.0:
+                    rcy, rcx = cy, cx
+            else:
+                rcy, rcx = cy, cx
+
+            r_ring = np.sqrt((yy - rcy) ** 2 + (xx - rcx) ** 2)
+            seed_r = r_ring[seed_mask]
+            r_lo = max(0.0, float(np.percentile(seed_r, 5)) - 3.5)
+            r_hi = min(rmax * 0.84, float(np.percentile(seed_r, 95)) + 3.5)
+
+            sel_cids = [primary["cid"]]
+            for c in cands[1:]:
+                cr = r_ring[c["mask"]]
+                in_band = float(((cr >= r_lo) & (cr <= r_hi)).mean())
+                if in_band >= 0.65 and (c["size"] >= 10 or (c["size"] >= 6 and c["mean_d5"] >= 0.50)):
+                    sel_cids.append(c["cid"])
+            chosen_core = np.isin(cc, sel_cids)
+            n_arcs = len(sel_cids)
+
+    if not chosen_core.any():
+        used_fallback = True
+        core2 = fails & zone & (nbr3 >= 4.0)
+        cc2, ncc2 = cc_label(core2, structure=_STRUCT8)
+        if ncc2 > 0:
+            sizes2 = np.bincount(cc2.ravel())[1:]
+            chosen_core = cc2 == (int(np.argmax(sizes2)) + 1)
+            n_arcs = 1
+        else:
+            cc3, ncc3 = cc_label(fails, structure=_STRUCT8)
+            if ncc3 > 0:
+                sizes3 = np.bincount(cc3.ravel())[1:]
+                chosen_core = cc3 == (int(np.argmax(sizes3)) + 1)
+                n_arcs = 1
+
+    out = chosen_core | (binary_dilation(chosen_core, structure=_STRUCT4) & fails & zone & (nbr3 >= 4.0))
+    out_nbr = convolve(out.astype(np.float32), _KERNEL3, mode="constant", cval=0.0)
+    out = (out | (fails & zone & (out_nbr >= 3.0) & (nbr3 >= 4.0))) & fails
+
+    oy, ox = np.where(out)
+    if len(oy):
+        ocy = 0.5 * (float(oy.min()) + float(oy.max()))
+        ocx = 0.5 * (float(ox.min()) + float(ox.max()))
+        ang_cov12 = int((np.histogram(np.arctan2(oy - ocy, ox - ocx), bins=12, range=(-np.pi, np.pi))[0] > 0).sum())
+    else:
+        ang_cov12 = 0
+
+    return out, {
+        "donor_class": "D",
+        "extracted_pixels": int(out.sum()),
+        "num_components": n_arcs,
+        "ang_cov12": ang_cov12,
+        "used_fallback": used_fallback,
+    }
+
+
+def extract_edge_loc_candidate(wafer_el: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
+    """Extract an estimated Edge-Loc ('EL') foreground from a single-defect donor wafer.
+
+    Detects one or more high-density localized rim arcs via circularly smoothed angular rim failure
+    density (preserving genuine multi-arc EL while leaving clean background rim gaps untouched so EL
+    does not masquerade as ER), plus dense inward crescent growth connected to the active rim sector.
+    """
+    valid = wafer_el != 0
+    fails = (wafer_el == 2) & valid
+    if not fails.any():
+        return np.zeros_like(fails, dtype=bool), {
+            "donor_class": "EL",
+            "extracted_pixels": 0,
+            "num_components": 0,
+            "arc_deg": 0.0,
+            "used_fallback": True,
+        }
+
+    f = _local_morphology_fields(valid, fails)
+    nbr3, dens3, dens5, edt, theta = f["nbr3"], f["dens3"], f["dens5"], f["edt"], f["theta"]
+    rim = valid & (edt <= 2.5)
+    nbins = 72
+    bin_idx = np.floor((theta + np.pi) / (2.0 * np.pi) * nbins).astype(int) % nbins
+    v_cnt = np.bincount(bin_idx[rim], minlength=nbins).astype(np.float64)
+    f_cnt = np.bincount(bin_idx[rim & fails], minlength=nbins).astype(np.float64)
+    rate = f_cnt / np.maximum(v_cnt, 1.0)
+
+    w_kern = np.array([1.0, 2.0, 3.0, 2.0, 1.0], dtype=np.float64) / 9.0
+    padded = np.concatenate([rate[-2:], rate, rate[:2]])
+    smooth = np.convolve(padded, w_kern, mode="valid")
+
+    active = smooth >= 0.43
+    active_ext = np.concatenate([active[-3:], active, active[:3]])
+    active_ext = binary_closing(active_ext, structure=np.ones(3, dtype=bool))
+    active = active_ext[3:-3]
+
+    used_fallback = False
+    n_runs = 0
+    sel_bins = np.zeros(nbins, dtype=bool)
+    if active.any():
+        if active.all():
+            sel_bins = smooth >= 0.43
+            n_runs = 1
+        else:
+            shift = int(np.argmin(active))
+            rolled = np.roll(active, -shift)
+            runs: list[tuple[float, float, list[int]]] = []
+            i = 0
+            while i < nbins:
+                if rolled[i]:
+                    j = i
+                    while j < nbins and rolled[j]:
+                        j += 1
+                    orig_idxs = [(k + shift) % nbins for k in range(i, j)]
+                    runs.append((float(f_cnt[orig_idxs].sum()), float(smooth[orig_idxs].max()), orig_idxs))
+                    i = j
+                else:
+                    i += 1
+            kept = [r for r in runs if r[0] >= 8.0 and r[1] >= 0.50]
+            if not kept:
+                runs.sort(key=lambda x: x[0], reverse=True)
+                kept = [runs[0]]
+                used_fallback = True
+            n_runs = len(kept)
+            for _, _, idxs in kept:
+                sel_bins[idxs] = True
+            sel_ext = np.concatenate([sel_bins[-1:], sel_bins, sel_bins[:1]])
+            dil = binary_dilation(sel_ext, structure=np.ones(3, dtype=bool))[1:-1]
+            sel_bins = sel_bins | (dil & (rate >= 0.25))
+    else:
+        used_fallback = True
+        peak = int(np.argmax(smooth))
+        for d in range(-4, 5):
+            sel_bins[(peak + d) % nbins] = True
+        n_runs = 1
+
+    sector_mask = sel_bins[bin_idx]
+    rim_in_sec = fails & rim & sector_mask
+    cc_r, _ = cc_label(rim_in_sec, structure=_STRUCT8)
+    r_sizes = np.bincount(cc_r.ravel())
+    out = rim_in_sec & (r_sizes[cc_r] >= 2)
+    if not out.any():
+        out = rim_in_sec.copy()
+
+    inward_cand = fails & valid & sector_mask & (edt <= 6.5) & (nbr3 >= 5.0) & (dens5 >= 0.44)
+    combined = out | inward_cand
+    cc_c, ncc_c = cc_label(combined, structure=_STRUCT8)
+    if ncc_c > 0 and out.any():
+        touch_cids = set(np.unique(cc_c[out]).tolist()) - {0}
+        out = np.isin(cc_c, list(touch_cids))
+
+    out = (
+        out
+        | (
+            binary_dilation(out, structure=_STRUCT4)
+            & fails
+            & valid
+            & sector_mask
+            & (edt <= 6.5)
+            & (dens3 >= 0.45)
+        )
+    ) & fails
+
+    if not out.any():
+        used_fallback = True
+        out = rim_in_sec.copy()
+    if not out.any():
+        used_fallback = True
+        cc_fb, ncc_fb = cc_label(fails, structure=_STRUCT8)
+        if ncc_fb > 0:
+            sizes_fb = np.bincount(cc_fb.ravel())[1:]
+            out = cc_fb == (int(np.argmax(sizes_fb)) + 1)
+
+    return out, {
+        "donor_class": "EL",
+        "extracted_pixels": int(out.sum()),
+        "num_components": n_runs,
+        "arc_deg": round(float(sel_bins.sum() * (360.0 / nbins)), 1),
+        "used_fallback": used_fallback,
+    }
+
+
+def extract_edge_ring_candidate(wafer_er: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
+    """Extract an estimated Edge-Ring ('ER') 360-degree rim ring from a single-defect donor wafer.
+
+    Retains the entire outer rim band (`edt <= 1.5` intact + `>=2-px` 8-CC in `edt <= 2.5`) so thin
+    1-2 px gaps never break the full perimeter ring into isolated arcs, plus dense attached inward
+    ring pixels (`2.5 < edt <= 4.5`) for thicker edge rings.
+    """
+    valid = wafer_er != 0
+    fails = (wafer_er == 2) & valid
+    if not fails.any():
+        return np.zeros_like(fails, dtype=bool), {
+            "donor_class": "ER",
+            "extracted_pixels": 0,
+            "num_components": 0,
+            "ang_cov12": 0,
+            "used_fallback": True,
+        }
+
+    f = _local_morphology_fields(valid, fails)
+    nbr3, dens5, edt, cy, cx = f["nbr3"], f["dens5"], f["edt"], f["cy"], f["cx"]
+    rim15 = fails & valid & (edt <= 1.5)
+    rim25 = fails & valid & (edt <= 2.5)
+    cc_r, _ = cc_label(rim25, structure=_STRUCT8)
+    r_sizes = np.bincount(cc_r.ravel())
+    out = rim15 | (rim25 & (r_sizes[cc_r] >= 2))
+
+    used_fallback = False
+    if int(out.sum()) < 20:
+        out = rim25.copy()
+        used_fallback = True
+    if not out.any():
+        used_fallback = True
+        cc_fb, ncc_fb = cc_label(fails, structure=_STRUCT8)
+        if ncc_fb > 0:
+            sizes_fb = np.bincount(cc_fb.ravel())[1:]
+            out = cc_fb == (int(np.argmax(sizes_fb)) + 1)
+
+    thick_cand = fails & valid & (edt > 2.5) & (edt <= 4.5) & (nbr3 >= 6.0) & (dens5 >= 0.48)
+    for _ in range(2):
+        grow = binary_dilation(out, structure=_STRUCT4) & thick_cand
+        if not (grow & (~out)).any():
+            break
+        out = out | grow
+
+    out = out & fails
+    oy, ox = np.where(out)
+    ang_cov12 = (
+        int((np.histogram(np.arctan2(oy - cy, ox - cx), bins=12, range=(-np.pi, np.pi))[0] > 0).sum())
+        if len(oy)
+        else 0
+    )
+    _, n_cc_out = cc_label(out, structure=_STRUCT8)
+    return out, {
+        "donor_class": "ER",
+        "extracted_pixels": int(out.sum()),
+        "num_components": int(n_cc_out),
+        "ang_cov12": ang_cov12,
+        "used_fallback": used_fallback,
+    }
+
+
+def extract_donor_foreground(wafer: np.ndarray, donor_class: str) -> tuple[np.ndarray, dict[str, Any]]:
+    """Dispatch donor foreground extraction for the 5 supported donor classes (`S`, `C`, `D`, `EL`, `ER`)."""
+    cls = str(donor_class).strip().upper()
+    if cls == "S":
+        mask, info = extract_scratch_candidate(wafer)
+        return mask, {"donor_class": "S", **info}
+    if cls == "C":
+        return extract_center_candidate(wafer)
+    if cls == "D":
+        return extract_donut_candidate(wafer)
+    if cls == "EL":
+        return extract_edge_loc_candidate(wafer)
+    if cls == "ER":
+        return extract_edge_ring_candidate(wafer)
+    raise ValueError(f"Unsupported donor_class '{donor_class}'. Expected one of ('S', 'C', 'D', 'EL', 'ER').")
+
+
+def local_transplant_mix(
+    host_wafer: np.ndarray,
+    donor_wafer: np.ndarray,
+    y_host: np.ndarray,
+    y_donor: np.ndarray,
+    host_cls: str,
+    donor_cls: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+    """Compose host-preserving local foreground transplant and same-pair full OR in original coordinates."""
+    wa = validate_wafer(host_wafer)
+    wb = validate_wafer(donor_wafer)
+    legal, reason = is_legal_two_mix_pair(host_cls, donor_cls)
+    if not legal:
+        raise ValueError(reason)
+
+    yh = np.asarray(y_host, dtype=np.float32)
+    yd = np.asarray(y_donor, dtype=np.float32)
+    if yh.shape != (NUM_CLASSES,) or yd.shape != (NUM_CLASSES,):
+        raise ValueError("y_host and y_donor must be 8-dim label vectors")
+    if int((yh >= 0.5).sum()) != 1 or int((yd >= 0.5).sum()) != 1:
+        raise ValueError("Local transplant only accepts single-defect source wafers (order == 1)")
+    if yh[LABEL_ORDER.index(host_cls)] < 0.5 or yd[LABEL_ORDER.index(donor_cls)] < 0.5:
+        raise ValueError("Source label vectors do not match declared host/donor class names")
+
+    va = wa != 0
+    vb = wb != 0
+    if not np.array_equal(va, vb):
+        raise ValueError("Local transplant requires strictly identical valid wafer masks")
+
+    valid = va
+    fa = (wa == 2) & valid
+    fb = (wb == 2) & valid
+    if not fa.any() or not fb.any():
+        raise ValueError("Source wafer has zero failed dies")
+
+    fg_mask, ext_info = extract_donor_foreground(wb, donor_cls)
+    fg_mask = fg_mask & fb & valid
+    ext_px = int(fg_mask.sum())
+    overlap_mask = fg_mask & fa
+    net_added_mask = fg_mask & (~fa)
+    overlap_px = int(overlap_mask.sum())
+    net_px = int(net_added_mask.sum())
+
+    out_local = np.where(valid, 1, 0).astype(np.uint8)
+    out_local[valid & (fa | fg_mask)] = 2
+
+    out_full_or = np.where(valid, 1, 0).astype(np.uint8)
+    out_full_or[valid & (fa | fb)] = 2
+
+    y_mix = np.logical_or(yh >= 0.5, yd >= 0.5).astype(np.float32)
+    meta = {
+        **ext_info,
+        "valid_dies": int(valid.sum()),
+        "host_fails": int(fa.sum()),
+        "donor_fails": int(fb.sum()),
+        "extracted_pixels": ext_px,
+        "overlap_pixels": overlap_px,
+        "net_added_pixels": net_px,
+        "overlap_ratio": round(float(overlap_px / max(ext_px, 1)), 6),
+        "local_fails": int((out_local == 2).sum()),
+        "full_or_fails": int((out_full_or == 2).sum()),
+        "local_wafer_hash": hash_wafer(out_local),
+        "full_or_wafer_hash": hash_wafer(out_full_or),
+    }
+    return out_local, out_full_or, y_mix, fg_mask, meta
+
+
+def build_local_transplant_manifests(
+    corpus: WaferCorpus,
+    comp_gen_train_ids: list[str],
+    ratio: float = 0.25,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Generate diversified strictly mask-matched 2,253-pair all-13 manifest and its verbatim 866-pair S5 slice.
+
+    Strictly uses single-defect (`order == 1`) wafers inside `comp_gen.train_ids` ONLY.
+    Matches B2/B3's exact 13-class quotas (173-174 per combo, total 2,253) while maximizing both
+    per-combo unique hosts/donors (targeting max_reuse=1 inside every combo) and global source spread.
+    """
+    rng = np.random.default_rng(seed)
+    train_id_set = set(comp_gen_train_ids)
+    existing_train_hashes = {
+        corpus.matrix_hashes[corpus.id_to_index[sid]] for sid in comp_gen_train_ids
+    }
+
+    single_buckets: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
+    for sid in comp_gen_train_ids:
+        idx = corpus.id_to_index[sid]
+        order = int(corpus.orders[idx])
+        if order >= 3:
+            raise ValueError(f"High-order sample {sid} found inside comp_gen_train_ids!")
+        if order == 1:
+            cls = corpus.fine_classes[idx]
+            if cls in ALLOWED_SINGLE_SOURCES:
+                mh = hash_wafer((corpus.wafers[idx] != 0).astype(np.uint8))
+                single_buckets[cls][mh].append(idx)
+
+    target_total = int(round(ratio * len(comp_gen_train_ids)))
+    if target_total <= 0:
+        raise ValueError(f"Target synthetic count must be positive, got {target_total}")
+
+    num_combos = len(ALLOWED_TWO_MIX_COMBINATIONS)
+    base_quota = target_total // num_combos
+    rem = target_total % num_combos
+
+    # Pre-assign deterministic tie-break random priorities per sample ID for global balanced allocation
+    rand_tie: dict[str, float] = {
+        sid: float(rng.random()) for sid in sorted(comp_gen_train_ids)
+    }
+    global_use_count: dict[str, int] = defaultdict(int)
+    used_source_pairs: set[tuple[str, str]] = set()
+    seen_local_hashes = set(existing_train_hashes)
+
+    manifest_all13: list[dict[str, Any]] = []
+    skipped_stats: dict[str, dict[str, int]] = {}
+
+    for c_idx, (cls_a, cls_b) in enumerate(ALLOWED_TWO_MIX_COMBINATIONS):
+        fc = f"{cls_a}+{cls_b}"
+        host_cls, donor_cls = LOCAL_TRANSPLANT_ROLE_MAP[fc]
+        quota = base_quota + (1 if c_idx < rem else 0)
+
+        h_buckets = single_buckets[host_cls]
+        d_buckets = single_buckets[donor_cls]
+        common_masks = sorted(
+            [
+                (min(len(h_buckets[mh]), len(d_buckets[mh])), mh)
+                for mh in (set(h_buckets.keys()) & set(d_buckets.keys()))
+            ],
+            reverse=True,
+        )
+        if not common_masks:
+            raise RuntimeError(f"No shared valid-mask bucket for combo '{fc}' ({host_cls} <- {donor_cls})")
+
+        combo_used_hosts: set[str] = set()
+        combo_used_donors: set[str] = set()
+        combo_recs: list[dict[str, Any]] = []
+        skip_zero_net = 0
+        skip_dup_hash = 0
+
+        # Pass 1 (strictly 1-to-1 unique hosts & unique donors inside combo, prioritizing globally least-used)
+        # Pass 2 (only if strictly unique pairs fall short of quota: allow minimal reuse inside combo)
+        for allow_combo_reuse in (False, True):
+            if len(combo_recs) >= quota:
+                break
+            for _, mh in common_masks:
+                if len(combo_recs) >= quota:
+                    break
+                h_pool = list(h_buckets[mh])
+                d_pool = list(d_buckets[mh])
+                # Sort by (global_use_count, deterministic random tie-breaker) so global reuse stays balanced
+                h_sorted = sorted(
+                    h_pool,
+                    key=lambda idx: (
+                        global_use_count[corpus.sample_ids[idx]],
+                        rand_tie[corpus.sample_ids[idx]],
+                    ),
+                )
+                d_sorted = sorted(
+                    d_pool,
+                    key=lambda idx: (
+                        global_use_count[corpus.sample_ids[idx]],
+                        rand_tie[corpus.sample_ids[idx]],
+                    ),
+                )
+                # Shuffle donor order within the lowest-usage tier so pairing is non-monotonic
+                if not allow_combo_reuse:
+                    cand_h = [i for i in h_sorted if corpus.sample_ids[i] not in combo_used_hosts]
+                    cand_d = [i for i in d_sorted if corpus.sample_ids[i] not in combo_used_donors]
+                    # Take up to slightly more than needed from least-used front and pair with random offset
+                    take_n = min(len(cand_h), len(cand_d))
+                    if take_n <= 0:
+                        continue
+                    # Group by global usage count and shuffle inside each usage tier
+                    def _tier_shuffle(idxs: list[int]) -> list[int]:
+                        by_u: dict[int, list[int]] = defaultdict(list)
+                        for idx in idxs:
+                            by_u[global_use_count[corpus.sample_ids[idx]]].append(idx)
+                        out_list: list[int] = []
+                        for u in sorted(by_u.keys()):
+                            arr = by_u[u]
+                            perm = rng.permutation(len(arr))
+                            out_list.extend(arr[int(p)] for p in perm)
+                        return out_list
+
+                    cand_h = _tier_shuffle(cand_h)
+                    cand_d = _tier_shuffle(cand_d)
+                    pair_iter = list(zip(cand_h, cand_d))
+                else:
+                    pair_iter = []
+                    for ih in h_sorted:
+                        for idn in d_sorted:
+                            pair_iter.append((ih, idn))
+                    perm = rng.permutation(len(pair_iter))
+                    pair_iter = [pair_iter[int(p)] for p in perm]
+
+                for ih, idn in pair_iter:
+                    if len(combo_recs) >= quota:
+                        break
+                    sid_h = corpus.sample_ids[ih]
+                    sid_d = corpus.sample_ids[idn]
+                    assert sid_h in train_id_set and sid_d in train_id_set
+                    if not allow_combo_reuse and (sid_h in combo_used_hosts or sid_d in combo_used_donors):
+                        continue
+                    pair_key = (sid_h, sid_d) if sid_h < sid_d else (sid_d, sid_h)
+                    if pair_key in used_source_pairs:
+                        continue
+
+                    out_local, _, y_mix, _, meta = local_transplant_mix(
+                        corpus.wafers[ih],
+                        corpus.wafers[idn],
+                        corpus.y[ih],
+                        corpus.y[idn],
+                        host_cls,
+                        donor_cls,
+                    )
+                    if meta["net_added_pixels"] <= 0:
+                        skip_zero_net += 1
+                        continue
+                    lh = meta["local_wafer_hash"]
+                    if lh in seen_local_hashes:
+                        skip_dup_hash += 1
+                        continue
+
+                    used_source_pairs.add(pair_key)
+                    seen_local_hashes.add(lh)
+                    combo_used_hosts.add(sid_h)
+                    combo_used_donors.add(sid_d)
+                    global_use_count[sid_h] += 1
+                    global_use_count[sid_d] += 1
+
+                    pair_id = f"lt13_{len(manifest_all13):05d}"
+                    rec: dict[str, Any] = {
+                        "pair_id": pair_id,
+                        "mode": "local_transplant",
+                        "host_id": sid_h,
+                        "donor_id": sid_d,
+                        "host_class": host_cls,
+                        "donor_class": donor_cls,
+                        "fine_class": fc,
+                        "label": [int(v) for v in y_mix.tolist()],
+                        "mask_hash": mh,
+                        "seed": seed,
+                        "extracted_pixels": int(meta["extracted_pixels"]),
+                        "overlap_pixels": int(meta["overlap_pixels"]),
+                        "net_added_pixels": int(meta["net_added_pixels"]),
+                        "overlap_ratio": float(meta["overlap_ratio"]),
+                        "used_fallback": bool(meta["used_fallback"]),
+                        "host_fails": int(meta["host_fails"]),
+                        "donor_fails": int(meta["donor_fails"]),
+                        "local_fails": int(meta["local_fails"]),
+                        "full_or_fails": int(meta["full_or_fails"]),
+                        "local_wafer_hash": lh,
+                    }
+                    if "ang_cov12" in meta:
+                        rec["donor_ang_cov12"] = int(meta["ang_cov12"])
+                    if "arc_deg" in meta:
+                        rec["donor_arc_deg"] = float(meta["arc_deg"])
+                    if "primary_span" in meta:
+                        rec["donor_primary_span"] = float(meta["primary_span"])
+                        rec["donor_primary_elongation"] = float(meta["primary_elongation"])
+
+                    combo_recs.append(rec)
+                    manifest_all13.append(rec)
+
+        skipped_stats[fc] = {
+            "skip_zero_net": skip_zero_net,
+            "skip_dup_hash": skip_dup_hash,
+        }
+
+    manifest_s5 = [r for r in manifest_all13 if r["donor_class"] == "S"]
+
+    def _summarize(recs: list[dict[str, Any]], subset_name: str, expected_target: int) -> dict[str, Any]:
+        by_fc: dict[str, dict[str, Any]] = {}
+        global_by_cls: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        for r in recs:
+            global_by_cls[r["host_class"]][r["host_id"]] += 1
+            global_by_cls[r["donor_class"]][r["donor_id"]] += 1
+
+        fcs_present = [
+            f"{a}+{b}"
+            for a, b in ALLOWED_TWO_MIX_COMBINATIONS
+            if any(r["fine_class"] == f"{a}+{b}" for r in recs)
+        ]
+        for fc in fcs_present:
+            sub = [r for r in recs if r["fine_class"] == fc]
+            h_cnts: dict[str, int] = defaultdict(int)
+            d_cnts: dict[str, int] = defaultdict(int)
+            for r in sub:
+                h_cnts[r["host_id"]] += 1
+                d_cnts[r["donor_id"]] += 1
+            nets = [r["net_added_pixels"] for r in sub]
+            ovs = [r["overlap_ratio"] for r in sub]
+            exts = [r["extracted_pixels"] for r in sub]
+            by_fc[fc] = {
+                "host_class": sub[0]["host_class"],
+                "donor_class": sub[0]["donor_class"],
+                "count": len(sub),
+                "unique_hosts": len(h_cnts),
+                "unique_donors": len(d_cnts),
+                "max_host_reuse_in_combo": max(h_cnts.values()),
+                "max_donor_reuse_in_combo": max(d_cnts.values()),
+                "extracted_median": round(float(np.median(exts)), 1),
+                "net_added_median": round(float(np.median(nets)), 1),
+                "net_added_min": int(min(nets)),
+                "overlap_ratio_median": round(float(np.median(ovs)), 4),
+                "overlap_ratio_max": round(float(max(ovs)), 4),
+                "fallback_count": sum(1 for r in sub if r["used_fallback"]),
+                **skipped_stats.get(fc, {}),
+            }
+
+        global_cls_summary = {
+            cls: {
+                "total_slots": sum(cnts.values()),
+                "unique_sources": len(cnts),
+                "max_global_reuse": max(cnts.values()),
+            }
+            for cls, cnts in sorted(global_by_cls.items())
+        }
+        return {
+            "mode": "local_transplant",
+            "subset": subset_name,
+            "seed": seed,
+            "ratio_relative_to_real_train": round(len(recs) / max(len(comp_gen_train_ids), 1), 6),
+            "share_of_mixed_pool": round(len(recs) / max(len(comp_gen_train_ids) + len(recs), 1), 6),
+            "target_count": expected_target,
+            "actual_count": len(recs),
+            "shortfall": int(expected_target - len(recs)),
+            "total_fallback_count": sum(1 for r in recs if r["used_fallback"]),
+            "pairs_fingerprint": compute_pairs_fingerprint(recs),
+            "global_source_diversity_by_class": global_cls_summary,
+            "by_fine_class": by_fc,
+        }
+
+    s5_target = sum(
+        base_quota + (1 if c_idx < rem else 0)
+        for c_idx, (a, b) in enumerate(ALLOWED_TWO_MIX_COMBINATIONS)
+        if f"{a}+{b}" in LOCAL_TRANSPLANT_SCRATCH_COMBOS
+    )
+    qa_all13 = _summarize(manifest_all13, "all13", target_total)
+    qa_s5 = _summarize(manifest_s5, "s5_scratch_only", s5_target)
+    qa_s5["parent_all13_pairs_fingerprint"] = qa_all13["pairs_fingerprint"]
+
+    return {
+        "pairs_all13": manifest_all13,
+        "qa_all13": qa_all13,
+        "pairs_s5": manifest_s5,
+        "qa_s5": qa_s5,
+    }
+
+
+def reconstruct_local_transplant_wafer(
+    host_wafer: np.ndarray,
+    donor_wafer: np.ndarray,
+    record: dict[str, Any],
+    variant: str = "local_transplant",
+) -> np.ndarray:
+    """Deterministically reconstruct discrete `(52, 52)` wafer for `local_transplant` or same-pair `full_or`."""
+    va = host_wafer != 0
+    vb = donor_wafer != 0
+    if not np.array_equal(va, vb):
+        raise ValueError(f"Mask mismatch reconstructing '{record.get('pair_id')}'")
+    fa = (host_wafer == 2) & va
+    fb = (donor_wafer == 2) & vb
+    v_key = variant.strip().lower()
+    if v_key == "full_or":
+        merged = fa | fb
+    elif v_key == "local_transplant":
+        fg, _ = extract_donor_foreground(donor_wafer, str(record["donor_class"]))
+        merged = fa | (fg & fb & va)
+    else:
+        raise ValueError(f"Unsupported local_transplant reconstruction variant '{variant}'")
+    out = np.where(va, 1, 0).astype(np.uint8)
+    out[va & merged] = 2
+    if v_key == "local_transplant" and "local_wafer_hash" in record:
+        got_h = hash_wafer(out)
+        if got_h != str(record["local_wafer_hash"]):
+            raise ValueError(
+                f"Bit-exact reconstruction hash mismatch for '{record.get('pair_id')}': "
+                f"got={got_h[:12]} vs manifest={str(record['local_wafer_hash'])[:12]}"
+            )
+    return out
+
+
+def verify_local_transplant_manifest(
+    corpus: WaferCorpus,
+    split_data: dict[str, Any],
+    pairs_path: str | Path,
+    expected_subset: str | None = None,
+) -> dict[str, Any]:
+    """Strictly verify a local_transplant JSONL manifest against raw corpus & `comp_gen.train_ids`."""
+    pairs = load_pairs_manifest(pairs_path)
+    pair_ids = [str(r["pair_id"]) for r in pairs]
+    if len(set(pair_ids)) != len(pair_ids):
+        raise ValueError(f"Local-transplant manifest '{pairs_path}' contains duplicate pair_id entries")
+
+    train_set = set(split_data["train_ids"])
+    wafers_out: list[np.ndarray] = []
+    for r in pairs:
+        if str(r.get("mode", "")).strip().lower() != "local_transplant":
+            raise ValueError(f"Record '{r.get('pair_id')}' has invalid mode='{r.get('mode')}'")
+        sid_h = str(r["host_id"])
+        sid_d = str(r["donor_id"])
+        if sid_h not in train_set or sid_d not in train_set:
+            raise ValueError(f"Record '{r['pair_id']}' references non-training source ({sid_h}, {sid_d})")
+        ih = corpus.id_to_index[sid_h]
+        idn = corpus.id_to_index[sid_d]
+        if int(corpus.orders[ih]) != 1 or int(corpus.orders[idn]) != 1:
+            raise ValueError(f"Record '{r['pair_id']}' sources must be single-defect (order == 1)")
+
+        fc = str(r["fine_class"])
+        if fc not in LOCAL_TRANSPLANT_ROLE_MAP:
+            raise ValueError(f"Record '{r['pair_id']}' has illegal fine_class '{fc}'")
+        exp_h_cls, exp_d_cls = LOCAL_TRANSPLANT_ROLE_MAP[fc]
+        if str(r["host_class"]) != exp_h_cls or str(r["donor_class"]) != exp_d_cls:
+            raise ValueError(
+                f"Record '{r['pair_id']}' role mismatch: got ({r['host_class']}, {r['donor_class']}), "
+                f"expected ({exp_h_cls}, {exp_d_cls})"
+            )
+        if corpus.fine_classes[ih] != exp_h_cls or corpus.fine_classes[idn] != exp_d_cls:
+            raise ValueError(
+                f"Record '{r['pair_id']}' corpus class mismatch: ({corpus.fine_classes[ih]}, {corpus.fine_classes[idn]})"
+            )
+        if expected_subset == "s5" and exp_d_cls != "S":
+            raise ValueError(f"S5 manifest record '{r['pair_id']}' has non-S donor '{exp_d_cls}'")
+
+        exp_y = np.logical_or(corpus.y[ih] >= 0.5, corpus.y[idn] >= 0.5).astype(int).tolist()
+        if [int(v) for v in r["label"]] != exp_y:
+            raise ValueError(f"Record '{r['pair_id']}' label mismatch against OR of sources")
+
+        wa = corpus.wafers[ih]
+        wb = corpus.wafers[idn]
+        va = wa != 0
+        vb = wb != 0
+        if not np.array_equal(va, vb):
+            raise ValueError(f"Record '{r['pair_id']}' valid masks do not match")
+        if "mask_hash" in r and hash_wafer(va.astype(np.uint8)) != str(r["mask_hash"]):
+            raise ValueError(f"Record '{r['pair_id']}' mask_hash mismatch")
+
+        w_rec = reconstruct_local_transplant_wafer(wa, wb, r, variant="local_transplant")
+        if int((w_rec == 2).sum()) != int(r["local_fails"]):
+            raise ValueError(f"Record '{r['pair_id']}' local_fails mismatch")
+        if int(((w_rec == 2) & (wa != 2)).sum()) != int(r["net_added_pixels"]):
+            raise ValueError(f"Record '{r['pair_id']}' net_added_pixels mismatch")
+        wafers_out.append(w_rec)
+
+    pairs_fp = compute_pairs_fingerprint(pairs)
+    syn_wafers = np.stack(wafers_out, axis=0).astype(np.uint8)
+    syn_y = np.array([r["label"] for r in pairs], dtype=np.float32)
+    syn_fp = compute_synthetic_pool_fingerprint(syn_wafers, syn_y, pair_ids)
+    return {
+        "pairs": pairs,
+        "wafers": syn_wafers,
+        "y": syn_y,
+        "pair_ids": pair_ids,
+        "pairs_fingerprint": pairs_fp,
+        "synthetic_fingerprint": syn_fp,
+        "num_pairs": len(pairs),
+    }
+
+
+def save_local_transplant_artifacts(
+    result: dict[str, Any],
+    out_dir: Path | None = None,
+    dataset_fingerprint: str | None = None,
+    split_fingerprint: str | None = None,
+    mirror_to_repo: bool | None = None,
+) -> dict[str, Path]:
+    """Save `local_transplant_all13` and verbatim `local_transplant_s5` manifests & QA summaries to Drive/repo."""
+    drive_syn = out_dir or (get_drive_root(create=True) / "synthetic")
+    drive_syn.mkdir(parents=True, exist_ok=True)
+    should_mirror = (out_dir is None) if mirror_to_repo is None else mirror_to_repo
+    repo_syn = REPO_ROOT / "synthetic"
+
+    saved: dict[str, Path] = {}
+    for key_prefix, pairs_key, qa_key in (
+        ("local_transplant_all13", "pairs_all13", "qa_all13"),
+        ("local_transplant_s5", "pairs_s5", "qa_s5"),
+    ):
+        qa_doc = dict(result[qa_key])
+        if dataset_fingerprint:
+            qa_doc["dataset_fingerprint"] = dataset_fingerprint
+        if split_fingerprint:
+            qa_doc["split_fingerprint"] = split_fingerprint
+
+        jsonl_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in result[pairs_key]) + "\n"
+        qa_text = json.dumps(qa_doc, indent=2, ensure_ascii=False)
+
+        pairs_name = f"{key_prefix}_pairs.jsonl"
+        qa_name = f"{key_prefix}_qa_summary.json"
+        p_dst = drive_syn / pairs_name
+        q_dst = drive_syn / qa_name
+        atomic_write_text(p_dst, jsonl_text)
+        atomic_write_text(q_dst, qa_text)
+        if should_mirror and drive_syn.resolve() != repo_syn.resolve():
+            repo_syn.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(repo_syn / pairs_name, jsonl_text)
+            atomic_write_text(repo_syn / qa_name, qa_text)
+        saved[f"{key_prefix}_pairs"] = p_dst
+        saved[f"{key_prefix}_qa"] = q_dst
+
+    return saved
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Generate paired B2/B3 offline synthetic datasets, B4/B5 soft-mix, B2_real_resample, or proxy_ls"
@@ -1727,8 +2706,8 @@ def main() -> None:
         "--mode",
         type=str,
         default="union",
-        choices=["union", "mixup", "cutmix", "soft_all", "real_resample", "proxy_ls"],
-        help="Generation mode: union, mixup, cutmix, soft_all, real_resample, or proxy_ls",
+        choices=["union", "mixup", "cutmix", "soft_all", "real_resample", "proxy_ls", "local_transplant"],
+        help="Generation mode: union, mixup, cutmix, soft_all, real_resample, proxy_ls, or local_transplant",
     )
     parser.add_argument("--data", type=str, default="data/raw.npz")
     parser.add_argument("--split", type=str, default="splits/comp_gen.json")
@@ -1758,6 +2737,23 @@ def main() -> None:
         print("Saved proxy_ls split & manifest:", {k: str(v) for k, v in paths.items()})
         print("Split stats:", json.dumps(res["split"]["stats"], indent=2, ensure_ascii=False))
         print("QA Summary:", json.dumps(res["qa_summary"], indent=2, ensure_ascii=False))
+        return
+
+    if args.mode == "local_transplant":
+        res = build_local_transplant_manifests(
+            corpus,
+            comp_gen["train_ids"],
+            ratio=args.ratio,
+            seed=args.seed,
+        )
+        paths = save_local_transplant_artifacts(
+            res,
+            dataset_fingerprint=corpus.dataset_fingerprint,
+            split_fingerprint=comp_gen["split_fingerprint"],
+        )
+        print("Saved local_transplant manifests:", {k: str(v) for k, v in paths.items()})
+        print("All-13 QA:", json.dumps(res["qa_all13"], indent=2, ensure_ascii=False))
+        print("S5 QA:", json.dumps(res["qa_s5"], indent=2, ensure_ascii=False))
         return
 
     if args.mode == "union":
