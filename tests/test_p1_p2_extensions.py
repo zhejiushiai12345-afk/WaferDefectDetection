@@ -385,3 +385,139 @@ def test_proxy_ls_four_arms_exact_net_added_and_smoke_train(
         == metas["P_LS_local_or"]["augmented_samples_drawn_total"]
         == metas["P_LS_rand_or"]["augmented_samples_drawn_total"]
     )
+
+
+def test_proxy_ls_seed43_queue_and_isolated_eval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    import sys
+
+    from scripts.eval_proxy_ls import evaluate_proxy_ls, mcnemar_exact_pvalue
+
+    # 1. Verify seed=43 replication queue contract
+    q43_path = REPO_ROOT / "run_queue_proxy_ls_seed43.json"
+    assert q43_path.exists()
+    q43_doc = json.loads(q43_path.read_text(encoding="utf-8"))
+    entries = q43_doc["queue"]
+    assert [e["experiment_id"] for e in entries] == ["P_LS_none", "P_LS_local_or"]
+    for entry in entries:
+        assert int(entry["seed"]) == 43
+        cfg_p = REPO_ROOT / entry["config"]
+        assert cfg_p.exists()
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+        assert cfg["split_path"] == "splits/proxy_ls.json"
+        assert int(cfg["max_steps"]) == 2070
+
+    # 2. Verify CLI refuses to run without explicit --seed
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "eval_proxy_ls.py")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "--seed" in proc.stderr
+
+    # 3. Exact McNemar p-value sanity check (21 vs 0 -> 2 / 2^21)
+    assert mcnemar_exact_pvalue(21, 0) == pytest.approx(2.0 / (2 ** 21), rel=1e-9)
+    assert mcnemar_exact_pvalue(0, 0) == 1.0
+
+    # 4. End-to-end seed=42 vs seed=43 isolation & wrong-seed tamper guard on mini dataset
+    proj = _build_mini_project(tmp_path)
+    monkeypatch.setenv("WAFER_DRIVE_DIR", str(tmp_path))
+    corpus = proj["corpus"]
+
+    extra_wafers, extra_y = [], []
+    for k in range(4):
+        w = _make_circular_wafer([(18, 18 + k), (18, 19 + k), (28, 16 + k), (29, 17 + k), (30, 18 + k)])
+        extra_wafers.append(w)
+        yv = np.zeros(8, dtype=np.float32)
+        yv[4] = 1.0
+        yv[6] = 1.0
+        extra_y.append(yv)
+
+    from src.dataset import import_and_save_canonical, make_splits
+
+    src_npz = tmp_path / "src_proxy_s43.npz"
+    np.savez_compressed(
+        src_npz,
+        wafers=np.concatenate([corpus.wafers, np.stack(extra_wafers, axis=0)], axis=0),
+        y=np.concatenate([corpus.y, np.stack(extra_y, axis=0)], axis=0),
+    )
+    p_raw = tmp_path / "data" / "raw_proxy_s43.npz"
+    p_corpus = import_and_save_canonical(src_npz, p_raw)
+    p_splits = tmp_path / "splits_proxy_s43"
+    _, p_cg = make_splits(p_corpus, seed=42, b_two_mix_ratio=0.5, save_dir=p_splits)
+    built = build_proxy_ls_split_and_manifest(p_corpus, p_cg, target_pairs=4, seed=42)
+    paths = save_proxy_ls_artifacts(
+        built, split_out_dir=p_splits, syn_out_dir=tmp_path / "syn_proxy_s43", mirror_to_repo=False
+    )
+
+    run_dirs: dict[tuple[int, str], Path] = {}
+    for seed in (42, 43):
+        for exp_id in ("P_LS_none", "P_LS_local_or"):
+            cfg = json.loads((REPO_ROOT / "configs" / f"{exp_id}.json").read_text(encoding="utf-8"))
+            cfg["seed"] = seed
+            cfg["data_path"] = str(p_raw)
+            cfg["split_path"] = str(paths["split_json"])
+            if cfg["pairs_path"] is not None:
+                cfg["pairs_path"] = str(paths["pairs_jsonl"])
+            cfg["batch_size"] = 16
+            res = train(
+                cfg,
+                max_steps_override=2,
+                eval_interval_override=2,
+                run_id_override=f"smoke_{exp_id}_s{seed}",
+                device_override="cpu",
+            )
+            run_dirs[(seed, exp_id)] = Path(res["checkpoint"]).parent
+
+    out_42 = tmp_path / "eval_out" / "seed42"
+    out_43 = tmp_path / "eval_out" / "seed43"
+    ev42 = evaluate_proxy_ls(
+        seed=42,
+        arms=["P_LS_none", "P_LS_local_or"],
+        out_dir=out_42,
+        mirror_drive=False,
+        device="cpu",
+        data_path=p_raw,
+        split_path=paths["split_json"],
+        baseline_seed=None,
+    )
+    ev43 = evaluate_proxy_ls(
+        seed=43,
+        arms=["P_LS_none", "P_LS_local_or"],
+        out_dir=out_43,
+        mirror_drive=False,
+        device="cpu",
+        data_path=p_raw,
+        split_path=paths["split_json"],
+        baseline_seed=None,
+    )
+
+    assert ev42["summary_csv"].exists() and ev43["summary_csv"].exists()
+    assert ev42["summary_csv"] != ev43["summary_csv"]
+    assert set(ev43["summary"]["seed"].tolist()) == {43}
+    assert set(ev43["summary"]["experiment"].tolist()) == {"P_LS_none", "P_LS_local_or"}
+    assert set(ev43["summary"]["run_id"].tolist()) == {"smoke_P_LS_none_s43", "smoke_P_LS_local_or_s43"}
+    assert len(ev43["paired"]) == 3  # 3 decode modes x 1 pair (P_LS_local_or vs P_LS_none)
+    assert set(ev43["paired"]["arm_a"].tolist()) == {"P_LS_local_or"}
+    assert set(ev43["paired"]["arm_b"].tolist()) == {"P_LS_none"}
+
+    # Tampering seed in seed43/metadata.json must raise ValueError instead of silently evaluating wrong seed
+    meta43_path = run_dirs[(43, "P_LS_local_or")] / "metadata.json"
+    tampered_meta = json.loads(meta43_path.read_text(encoding="utf-8"))
+    tampered_meta["seed"] = 42
+    meta43_path.write_text(json.dumps(tampered_meta), encoding="utf-8")
+    with pytest.raises(ValueError, match="Seed mismatch"):
+        evaluate_proxy_ls(
+            seed=43,
+            arms=["P_LS_none", "P_LS_local_or"],
+            out_dir=out_43,
+            mirror_drive=False,
+            device="cpu",
+            data_path=p_raw,
+            split_path=paths["split_json"],
+            baseline_seed=None,
+        )
