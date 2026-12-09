@@ -9,7 +9,8 @@
   "augmentation": "cutmix",
   "cutmix_alpha": 1.0,
   "synthetic_path": null,
-  "synthetic_ratio": 0.0,
+  "pairs_path": "synthetic/b5_cutmix_pairs.jsonl",
+  "synthetic_ratio": 0.25,
   "batch_size": 128,
   "lr": 0.001,
   "weight_decay": 0.0001,
@@ -19,7 +20,7 @@
   "weight_rule": "sqrt_neg_pos_ratio_cap",
   "weight_cap": 15.0,
   "decode_protocol": ["raw", "val_threshold", "val_threshold+constraint"],
-  "match_mode": "strict_batch_ch0",
+  "match_mode": "strict_manifest",
   "max_area": 0,
   "output_dir": "results"
 }

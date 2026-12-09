@@ -1,0 +1,20 @@
+{
+  "mode": "mixup",
+  "alpha": 0.4,
+  "seed": 42,
+  "ratio": 0.25,
+  "target_count": 2253,
+  "actual_count": 2253,
+  "shortfall": 0,
+  "mean_lam": 0.5007,
+  "min_lam": 0.0001,
+  "max_lam": 0.9999,
+  "by_union_order": {
+    "0": 42,
+    "1": 656,
+    "2": 1555
+  },
+  "pairs_fingerprint": "6811e9e6875d0f9c",
+  "dataset_fingerprint": "fedda62cc26cdb67",
+  "split_fingerprint": "4bc5da55f847e321"
+}

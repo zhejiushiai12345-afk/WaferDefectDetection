@@ -1,4 +1,4 @@
-"""Unit & smoke tests for P1/P2 extension experiments (A3, A4, A5, B4, B5) and CutMix."""
+"""Unit & smoke tests for P1/P2 extension experiments (A3, A4, A5, B4, B5), offline B4/B5 manifests, and CutMix."""
 
 from __future__ import annotations
 
@@ -9,6 +9,12 @@ import numpy as np
 import pytest
 import torch
 
+from src.augment import (
+    build_soft_mix_manifest,
+    reconstruct_soft_mix_sample,
+    save_soft_mix_artifacts,
+    verify_soft_mix_manifest,
+)
 from src.dataset import encode, expected_split_name_for_experiment
 from src.evaluate import evaluate_checkpoint
 from src.paths import REPO_ROOT
@@ -35,7 +41,7 @@ def test_cutmix_valid_mask_constraints_and_area_ratio_labels() -> None:
         assert torch.equal(x_out, x_diff)
         assert torch.equal(y_out, y_legal)
 
-    # Illegal pairs with identical masks (C+D, NF+C, 3-order union) must NEVER be mixed
+    # Illegal pairs with identical masks (C+D, EL+ER, NF+C, R+C, 3-order union) must NEVER be mixed
     w_same_b = _make_circular_wafer([(20, 20), (21, 21), (22, 22)], radius=24.0)
     x_same = torch.from_numpy(np.stack([encode(w_large), encode(w_same_b)], axis=0))
     illegal_y_pairs = [
@@ -59,20 +65,114 @@ def test_cutmix_valid_mask_constraints_and_area_ratio_labels() -> None:
         x_out, y_out = _cutmix_batch(x_same, y_legal, np.random.default_rng(seed), alpha=1.0)
         if not torch.equal(y_out, y_legal):
             mixed_seen = True
-            # Background channel strictly unchanged and One-Hot sum == 1 everywhere
             assert torch.equal(x_out[:, 0], x_same[:, 0])
             assert torch.allclose(x_out.sum(dim=1), torch.ones((2, 52, 52)))
             assert torch.all((x_out == 0.0) | (x_out == 1.0))
-            # Soft label support <= 2 and sums to 1.0 for two single-defect sources
             for idx in range(2):
                 assert int((y_out[idx] > 0).sum().item()) <= 2
                 assert float(y_out[idx].sum().item()) == pytest.approx(1.0, abs=1e-5)
-                # Verify effective lambda matches valid-die area ratio granularity
                 lam_c = float(y_out[0, 0].item())
                 assert 0.0 <= lam_c <= 1.0
                 assert round(lam_c * valid_area) == pytest.approx(lam_c * valid_area, abs=1e-4)
             break
     assert mixed_seen is True
+
+
+def test_offline_b4_b5_manifests_verification_and_matched_pool_draws(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = _build_mini_project(tmp_path)
+    monkeypatch.setenv("WAFER_DRIVE_DIR", str(tmp_path))
+    corpus = proj["corpus"]
+    cg_split = proj["cg_split"]
+
+    # Build offline Mixup (B4) and CutMix (B5) manifests targeting exact 0.25 * len(comp_gen.train)
+    b4_res = build_soft_mix_manifest(corpus, cg_split["train_ids"], mode="mixup", ratio=0.25, alpha=0.4, seed=42)
+    b5_res = build_soft_mix_manifest(corpus, cg_split["train_ids"], mode="cutmix", ratio=0.25, alpha=1.0, seed=42)
+    assert b4_res["qa_summary"]["actual_count"] == b4_res["qa_summary"]["target_count"]
+    assert b5_res["qa_summary"]["actual_count"] == b5_res["qa_summary"]["target_count"]
+    assert b4_res["qa_summary"]["shortfall"] == 0 and b5_res["qa_summary"]["shortfall"] == 0
+
+    b4_paths = save_soft_mix_artifacts(b4_res, mode="mixup", out_dir=proj["syn_dir"], mirror_to_repo=False)
+    b5_paths = save_soft_mix_artifacts(b5_res, mode="cutmix", out_dir=proj["syn_dir"], mirror_to_repo=False)
+
+    # Verify reconstruction invariants for both manifests
+    v4 = verify_soft_mix_manifest(corpus, cg_split, b4_paths["pairs_jsonl"], augmentation="mixup", expected_alpha=0.4)
+    v5 = verify_soft_mix_manifest(corpus, cg_split, b5_paths["pairs_jsonl"], augmentation="cutmix", expected_alpha=1.0)
+    assert v4["num_pairs"] == v5["num_pairs"] == int(round(0.25 * len(cg_split["train_ids"])))
+
+    for rec in (v4["pairs"][0], v5["pairs"][0]):
+        ia = corpus.id_to_index[rec["source_id_a"]]
+        ib = corpus.id_to_index[rec["source_id_b"]]
+        x_rec, y_rec = reconstruct_soft_mix_sample(
+            corpus.wafers[ia], corpus.wafers[ib], corpus.y[ia], corpus.y[ib], rec
+        )
+        assert x_rec.shape == (3, 52, 52)
+        np.testing.assert_allclose(x_rec.sum(axis=0), np.ones((52, 52), dtype=np.float32), atol=1e-5)
+        np.testing.assert_allclose(y_rec, np.asarray(rec["label"], dtype=np.float32), atol=1e-5)
+
+    # Swapping B4 manifest into B5 (cutmix) must fail verification!
+    with pytest.raises(ValueError, match="mode"):
+        verify_soft_mix_manifest(corpus, cg_split, b4_paths["pairs_jsonl"], augmentation="cutmix")
+
+    # Tampering a CutMix lam_eff must fail verification!
+    bad_b5 = tmp_path / "bad_b5.jsonl"
+    tampered_rows = list(b5_res["pairs"])
+    tampered_rows[0] = {**tampered_rows[0], "lam_eff": 0.123456}
+    bad_b5.write_text("\n".join(json.dumps(r) for r in tampered_rows) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="lam_eff"):
+        verify_soft_mix_manifest(corpus, cg_split, bad_b5, augmentation="cutmix")
+
+    # Compare B2, B4, and B5 training draw statistics when pool size matches:
+    # all three share identical pool_size (raw + target_aug), seed=42, and draw IDENTICAL augmented counts!
+    b2_cfg = {
+        **proj["base_cfg"],
+        "experiment_id": "B2",
+        "augmentation": "union_direct",
+        "synthetic_path": str(proj["syn_paths"]["b2_npz"]),
+        "pairs_path": str(proj["syn_paths"]["pairs_jsonl"]),
+        "synthetic_ratio": 0.25,
+        "max_area": 1,
+    }
+    b4_cfg = {
+        **proj["base_cfg"],
+        "experiment_id": "B4",
+        "priority": "P1",
+        "augmentation": "mixup",
+        "mixup_alpha": 0.4,
+        "pairs_path": str(b4_paths["pairs_jsonl"]),
+        "synthetic_ratio": 0.25,
+    }
+    b5_cfg = {
+        **proj["base_cfg"],
+        "experiment_id": "B5",
+        "priority": "P2",
+        "augmentation": "cutmix",
+        "cutmix_alpha": 1.0,
+        "pairs_path": str(b5_paths["pairs_jsonl"]),
+        "synthetic_ratio": 0.25,
+    }
+
+    res_b2 = train(b2_cfg, max_steps_override=3, eval_interval_override=3, run_id_override="align_b2", device_override="cpu")
+    res_b4 = train(b4_cfg, max_steps_override=3, eval_interval_override=3, run_id_override="align_b4", device_override="cpu")
+    res_b5 = train(b5_cfg, max_steps_override=3, eval_interval_override=3, run_id_override="align_b5", device_override="cpu")
+
+    m2, m4, m5 = res_b2["metadata"], res_b4["metadata"], res_b5["metadata"]
+    assert m4["augmentation_mode"] == "offline_manifest_pool"
+    assert m5["augmentation_mode"] == "offline_manifest_pool"
+    assert m4["target_augmented_samples"] == m4["generated_augmented_samples"]
+    assert m5["target_augmented_samples"] == m5["generated_augmented_samples"]
+    assert m4["total_pool_samples"] == m5["total_pool_samples"]
+    assert m4["augmented_samples_drawn_total"] == m5["augmented_samples_drawn_total"]
+    assert m4["raw_samples_drawn_total"] == m5["raw_samples_drawn_total"]
+    assert m4["augmented_samples_drawn_total"] > 0
+    if m2["generated_augmented_samples"] == m4["generated_augmented_samples"]:
+        assert m2["augmented_samples_drawn_total"] == m4["augmented_samples_drawn_total"]
+
+    # evaluate_checkpoint verifies pairs_fingerprint cleanly for B4 and B5 too
+    ev4 = evaluate_checkpoint(res_b4["checkpoint"], split_name="val", corpus=corpus, device="cpu", save_outputs=False)
+    ev5 = evaluate_checkpoint(res_b5["checkpoint"], split_name="val", corpus=corpus, device="cpu", save_outputs=False)
+    assert 0.0 <= ev4["macro_ap"] <= 1.0 and 0.0 <= ev5["macro_ap"] <= 1.0
 
 
 def test_p1_p2_configs_and_queue_contract() -> None:
@@ -95,6 +195,8 @@ def test_p1_p2_configs_and_queue_contract() -> None:
         else:
             assert cfg["split_path"] == "splits/comp_gen.json"
             assert cfg["max_steps"] == 2130 and cfg["eval_interval"] == 71
+            assert cfg["synthetic_ratio"] == 0.25
+            assert (REPO_ROOT / cfg["pairs_path"]).exists()
 
 
 def test_p1_p2_all_five_strategies_smoke_train_eval_predict(
@@ -104,11 +206,20 @@ def test_p1_p2_all_five_strategies_smoke_train_eval_predict(
     monkeypatch.setenv("WAFER_DRIVE_DIR", str(tmp_path))
     sample_wafer = proj["corpus"].wafers[0]
 
+    b4_res = build_soft_mix_manifest(proj["corpus"], proj["cg_split"]["train_ids"], mode="mixup", ratio=0.25, alpha=0.4, seed=42)
+    b5_res = build_soft_mix_manifest(proj["corpus"], proj["cg_split"]["train_ids"], mode="cutmix", ratio=0.25, alpha=1.0, seed=42)
+    b4_paths = save_soft_mix_artifacts(b4_res, mode="mixup", out_dir=proj["syn_dir"], mirror_to_repo=False)
+    b5_paths = save_soft_mix_artifacts(b5_res, mode="cutmix", out_dir=proj["syn_dir"], mirror_to_repo=False)
+
     for exp_id in ("A3", "A4", "A5", "B4", "B5"):
         cfg = json.loads((REPO_ROOT / "configs" / f"{exp_id}.json").read_text(encoding="utf-8"))
         cfg["data_path"] = str(proj["raw_npz"])
         split_fname = Path(cfg["split_path"]).name
         cfg["split_path"] = str(proj["splits_dir"] / split_fname)
+        if exp_id == "B4":
+            cfg["pairs_path"] = str(b4_paths["pairs_jsonl"])
+        elif exp_id == "B5":
+            cfg["pairs_path"] = str(b5_paths["pairs_jsonl"])
         cfg["batch_size"] = 16
 
         res = train(

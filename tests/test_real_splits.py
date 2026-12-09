@@ -7,7 +7,7 @@ import json
 import numpy as np
 import pytest
 
-from src.augment import verify_synthetic_pool
+from src.augment import verify_soft_mix_manifest, verify_synthetic_pool
 from src.dataset import load_data, verify_split_integrity, verify_splits
 from src.paths import REPO_ROOT, resolve_data_path
 
@@ -77,3 +77,25 @@ def test_real_frozen_splits_and_paired_manifest() -> None:
             assert info_b2["pairs_fingerprint"] == info_b3["pairs_fingerprint"]
             assert info_b2["num_pairs"] == info_b3["num_pairs"] == 2253
             assert info_b2["synthetic_fingerprint"] != info_b3["synthetic_fingerprint"]
+
+    # Verify offline B4 (Mixup) and B5 (CutMix) manifests match B2/B3 target count (2,253)
+    b4_manifest = REPO_ROOT / "synthetic" / "b4_mixup_pairs.jsonl"
+    b5_manifest = REPO_ROOT / "synthetic" / "b5_cutmix_pairs.jsonl"
+    if b4_manifest.exists():
+        info_b4 = verify_soft_mix_manifest(
+            corpus=corpus,
+            split_data=cg,
+            pairs_path=b4_manifest,
+            augmentation="mixup",
+            expected_alpha=0.4,
+        )
+        assert info_b4["num_pairs"] == 2253
+    if b5_manifest.exists():
+        info_b5 = verify_soft_mix_manifest(
+            corpus=corpus,
+            split_data=cg,
+            pairs_path=b5_manifest,
+            augmentation="cutmix",
+            expected_alpha=1.0,
+        )
+        assert info_b5["num_pairs"] == 2253

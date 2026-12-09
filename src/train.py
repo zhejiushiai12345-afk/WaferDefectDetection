@@ -16,11 +16,15 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 
 from src import INPUT_SHAPE, LABEL_ORDER, NUM_CLASSES
-from src.augment import verify_synthetic_pool
-from src.dataset import WaferDataset, load_data, verify_split_integrity
+from src.augment import (
+    reconstruct_soft_mix_sample,
+    verify_soft_mix_manifest,
+    verify_synthetic_pool,
+)
+from src.dataset import WaferCorpus, WaferDataset, encode, load_data, verify_split_integrity
 from src.evaluate import (
     compute_macro_ap,
     compute_metrics,
@@ -212,6 +216,64 @@ def _cutmix_batch(
     return x_out, y_out
 
 
+class _TrainPoolDataset(Dataset):
+    """Unified training epoch dataset supporting raw, offline union (B2/B3), and offline soft-mix (B4/B5) pools."""
+
+    def __init__(
+        self,
+        chosen_indices: np.ndarray,
+        raw_wafers: np.ndarray,
+        raw_y: np.ndarray,
+        raw_ids: list[str],
+        syn_wafers: np.ndarray | None = None,
+        syn_y: np.ndarray | None = None,
+        syn_ids: list[str] | None = None,
+        soft_records: list[dict[str, Any]] | None = None,
+        corpus: WaferCorpus | None = None,
+    ) -> None:
+        self.chosen_indices = np.asarray(chosen_indices, dtype=np.int64)
+        self.raw_wafers = raw_wafers
+        self.raw_y = raw_y
+        self.raw_ids = raw_ids
+        self.n_raw = len(raw_wafers)
+        self.syn_wafers = syn_wafers
+        self.syn_y = syn_y
+        self.syn_ids = syn_ids
+        self.soft_records = soft_records
+        self.corpus = corpus
+
+    def __len__(self) -> int:
+        return len(self.chosen_indices)
+
+    def __getitem__(self, pos: int) -> tuple[torch.Tensor, torch.Tensor, str, int]:
+        pool_idx = int(self.chosen_indices[pos])
+        if pool_idx < self.n_raw:
+            x = torch.from_numpy(encode(self.raw_wafers[pool_idx]))
+            y = torch.from_numpy(self.raw_y[pool_idx].copy())
+            return x, y, self.raw_ids[pool_idx], 0
+
+        aug_idx = pool_idx - self.n_raw
+        if self.syn_wafers is not None and self.syn_y is not None and self.syn_ids is not None:
+            x = torch.from_numpy(encode(self.syn_wafers[aug_idx]))
+            y = torch.from_numpy(self.syn_y[aug_idx].copy())
+            return x, y, self.syn_ids[aug_idx], 1
+
+        if self.soft_records is not None and self.corpus is not None:
+            rec = self.soft_records[aug_idx]
+            ia = self.corpus.id_to_index[str(rec["source_id_a"])]
+            ib = self.corpus.id_to_index[str(rec["source_id_b"])]
+            x_arr, y_arr = reconstruct_soft_mix_sample(
+                self.corpus.wafers[ia],
+                self.corpus.wafers[ib],
+                self.corpus.y[ia],
+                self.corpus.y[ib],
+                rec,
+            )
+            return torch.from_numpy(x_arr), torch.from_numpy(y_arr), str(rec["pair_id"]), 1
+
+        raise RuntimeError(f"Pool index {pool_idx} out of bounds for raw size {self.n_raw}")
+
+
 def train(
     config: dict[str, Any],
     max_steps_override: int | None = None,
@@ -278,6 +340,14 @@ def train(
 
     pairs_fp: str | None = None
     synthetic_fp: str | None = None
+    syn_wafers: np.ndarray | None = None
+    syn_y: np.ndarray | None = None
+    syn_ids: list[str] | None = None
+    soft_records: list[dict[str, Any]] | None = None
+    augmentation_mode = "none"
+    target_aug = 0
+    generated_aug = 0
+
     if augmentation in ("union_direct", "union_denoised"):
         syn_rel = cfg.get("synthetic_path")
         if not syn_rel:
@@ -310,15 +380,31 @@ def train(
         )
         pairs_fp = syn_check["pairs_fingerprint"]
         synthetic_fp = syn_check["synthetic_fingerprint"]
-        pool_wafers = np.concatenate([raw_wafers, syn_wafers], axis=0)
-        pool_y = np.concatenate([raw_y, syn_y], axis=0)
-        pool_ids = list(raw_train_ids) + syn_ids
-    else:
-        pool_wafers = raw_wafers
-        pool_y = raw_y
-        pool_ids = list(raw_train_ids)
+        augmentation_mode = "offline_union_pool"
+        target_aug = int(round(float(cfg.get("synthetic_ratio", 0.25)) * len(raw_train_ids)))
+        generated_aug = len(syn_wafers)
+    elif augmentation in ("mixup", "cutmix"):
+        pairs_rel = cfg.get("pairs_path")
+        if pairs_rel:
+            exp_alpha = mixup_alpha if augmentation == "mixup" else cutmix_alpha
+            soft_check = verify_soft_mix_manifest(
+                corpus=corpus,
+                split_data=split_data,
+                pairs_path=pairs_rel,
+                augmentation=augmentation,
+                expected_alpha=exp_alpha,
+            )
+            pairs_fp = soft_check["pairs_fingerprint"]
+            synthetic_fp = soft_check["synthetic_fingerprint"]
+            soft_records = soft_check["pairs"]
+            augmentation_mode = "offline_manifest_pool"
+            target_aug = int(round(float(cfg.get("synthetic_ratio", 0.25)) * len(raw_train_ids)))
+            generated_aug = len(soft_records)
+        else:
+            augmentation_mode = "online_unmatched"
 
-    n_epoch_draw = len(raw_train_ids)  # SPEC §3.3: B1/B2/B3 draw identical sample count per epoch
+    total_pool_size = len(raw_train_ids) + generated_aug
+    n_epoch_draw = len(raw_train_ids)  # SPEC §3.3 & §6: B1..B5 draw identical sample count per epoch
     val_ds = WaferDataset.from_split(corpus, val_ids)
 
     # SPEC §5.1: Block training upfront if validation split has zero classes with both positive and negative examples
@@ -360,6 +446,8 @@ def train(
     t0 = time.perf_counter()
     global_step = 0
     epoch_idx = 0
+    raw_samples_drawn_total = 0
+    augmented_samples_drawn_total = 0
 
     def _build_metadata(
         status: str,
@@ -386,6 +474,7 @@ def train(
             "arch": arch,
             "loss": loss_name,
             "augmentation": augmentation,
+            "augmentation_mode": augmentation_mode,
             "seed": seed,
             "batch_size": batch_size,
             "lr": lr,
@@ -394,7 +483,12 @@ def train(
             "actual_steps": cur_step,
             "eval_interval": eval_interval,
             "raw_train_samples": len(raw_train_ids),
-            "total_pool_samples": len(pool_wafers),
+            "target_augmented_samples": target_aug,
+            "generated_augmented_samples": generated_aug,
+            "augmented_shortfall": max(0, target_aug - generated_aug),
+            "total_pool_samples": total_pool_size,
+            "raw_samples_drawn_total": raw_samples_drawn_total,
+            "augmented_samples_drawn_total": augmented_samples_drawn_total,
             "val_samples": len(val_ids),
             "pos_weight": [round(float(w), 6) for w in pos_weight.tolist()],
             "best_step": b_step,
@@ -516,25 +610,41 @@ def train(
 
     while global_step < max_steps:
         epoch_idx += 1
-        # Unbiased draw of n_epoch_draw samples from pool (for A1/A2/B1 pool==n_epoch_draw -> full shuffle)
-        chosen = rng.choice(len(pool_wafers), size=n_epoch_draw, replace=False)
-        ep_ds = WaferDataset(
-            pool_wafers[chosen],
-            pool_y[chosen],
-            [pool_ids[int(i)] for i in chosen],
+        # Unbiased draw of n_epoch_draw samples from pool (for A1..A5/B1 pool==n_epoch_draw -> full shuffle;
+        # for B2/B3/B4/B5 identical pool size=raw+2253 -> strictly matched augmented sample draw rate)
+        chosen = rng.choice(total_pool_size, size=n_epoch_draw, replace=False)
+        ep_ds = _TrainPoolDataset(
+            chosen_indices=chosen,
+            raw_wafers=raw_wafers,
+            raw_y=raw_y,
+            raw_ids=list(raw_train_ids),
+            syn_wafers=syn_wafers,
+            syn_y=syn_y,
+            syn_ids=syn_ids,
+            soft_records=soft_records,
+            corpus=corpus if soft_records is not None else None,
         )
         g_torch = torch.Generator()
         g_torch.manual_seed(seed + epoch_idx)
         loader = DataLoader(ep_ds, batch_size=batch_size, shuffle=True, num_workers=0, generator=g_torch)
 
-        for x_b, y_b, _ in loader:
+        for x_b, y_b, _, is_aug_b in loader:
             if global_step >= max_steps:
                 break
             model.train()
-            if augmentation == "mixup":
-                x_b, y_b = _mixup_batch(x_b, y_b, rng, alpha=mixup_alpha)
-            elif augmentation == "cutmix":
-                x_b, y_b = _cutmix_batch(x_b, y_b, rng, alpha=cutmix_alpha)
+            if augmentation_mode == "online_unmatched":
+                x_before = x_b
+                y_before = y_b
+                if augmentation == "mixup":
+                    x_b, y_b = _mixup_batch(x_b, y_b, rng, alpha=mixup_alpha)
+                elif augmentation == "cutmix":
+                    x_b, y_b = _cutmix_batch(x_b, y_b, rng, alpha=cutmix_alpha)
+                changed = (x_b != x_before).flatten(1).any(dim=1) | (y_b != y_before).any(dim=1)
+                n_aug = int(changed.sum().item())
+            else:
+                n_aug = int((is_aug_b > 0).sum().item())
+            augmented_samples_drawn_total += n_aug
+            raw_samples_drawn_total += int(x_b.size(0)) - n_aug
 
             x_b = x_b.to(dev)
             y_b = y_b.to(dev)
@@ -588,6 +698,8 @@ def train(
                         "val_valid_ap_classes": int(valid_cls),
                         "val_raw_emr": round(val_m["emr"], 6),
                         "val_raw_macro_f1": round(val_m["macro_f1"], 6),
+                        "raw_samples_drawn": raw_samples_drawn_total,
+                        "augmented_samples_drawn": augmented_samples_drawn_total,
                         "is_best": int(is_best),
                         "elapsed_sec": round(elapsed, 2),
                     }

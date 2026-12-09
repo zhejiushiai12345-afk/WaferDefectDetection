@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from scipy.ndimage import label as cc_label
 from src import LABEL_ORDER, NUM_CLASSES, WAFER_SHAPE
 from src.dataset import (
     WaferCorpus,
+    encode,
     hash_wafer,
     label_to_fine_class,
     load_data,
@@ -371,7 +373,29 @@ def build_pairs(
 
 
 def compute_pairs_fingerprint(pairs: list[dict[str, Any]]) -> str:
-    """Compute canonical OS-independent 16-char SHA-256 fingerprint over ordered synthetic pair records."""
+    """Compute canonical OS-independent 16-char SHA-256 fingerprint over ordered synthetic/soft-mix pair records."""
+    if pairs and pairs[0].get("mode") in ("mixup", "cutmix"):
+        canonical_soft = [
+            [
+                str(r["pair_id"]),
+                str(r["mode"]),
+                str(r["source_id_a"]),
+                str(r["source_id_b"]),
+                str(r.get("fine_class_a", "")),
+                str(r.get("fine_class_b", "")),
+                str(r.get("mask_hash", "")),
+                int(r.get("seed", 0)),
+                round(float(r.get("alpha", 0.0)), 6),
+                round(float(r.get("lam", r.get("lam_eff", 0.0))), 8),
+                [int(v) for v in r["box"]] if "box" in r else None,
+                int(r.get("valid_area", -1)),
+                int(r.get("replaced_area", -1)),
+                [round(float(v), 6) for v in r["label"]],
+            ]
+            for r in pairs
+        ]
+        return hashlib.sha256(json.dumps(canonical_soft, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
     canonical = [
         [
             str(r["pair_id"]),
@@ -660,12 +684,397 @@ def save_synthetic_artifacts(
     }
 
 
+def is_legal_low_order_soft_pair(ya: np.ndarray, yb: np.ndarray) -> tuple[bool, str]:
+    """Check SPEC v2.2 §6 low-order support rules for Mixup/CutMix source pairs.
+
+    Union of active labels must have support <= 2, forbid NF(5)/R(7) co-occurrence with any
+    other defect class, and forbid mutually exclusive C(0)+D(1) and EL(2)+ER(3).
+    """
+    union_y = (np.asarray(ya) >= 0.5) | (np.asarray(yb) >= 0.5)
+    support = int(union_y.sum())
+    if support > 2:
+        return False, f"Union support {support} exceeds low-order limit 2"
+    if support > 1 and (bool(union_y[5]) or bool(union_y[7])):
+        return False, "Near-full (NF) and Random (R) cannot co-occur with other defects"
+    if (bool(union_y[0]) and bool(union_y[1])) or (bool(union_y[2]) and bool(union_y[3])):
+        return False, "Mutually exclusive spatial pair (C+D or EL+ER) is prohibited"
+    return True, "ok"
+
+
+def reconstruct_soft_mix_sample(
+    wa: np.ndarray,
+    wb: np.ndarray,
+    ya: np.ndarray,
+    yb: np.ndarray,
+    record: dict[str, Any],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Deterministically reconstruct `(x: float32[3,52,52], y: float32[8])` from a verified B4/B5 record."""
+    mode = str(record["mode"]).strip().lower()
+    if mode == "mixup":
+        lam = float(record["lam"])
+        x = (lam * encode(wa) + (1.0 - lam) * encode(wb)).astype(np.float32)
+        y = (lam * np.asarray(ya, dtype=np.float32) + (1.0 - lam) * np.asarray(yb, dtype=np.float32)).astype(
+            np.float32
+        )
+        return x, y
+    if mode == "cutmix":
+        y1, y2, x1, x2 = (int(v) for v in record["box"])
+        valid = wa != 0
+        box_mask = np.zeros(WAFER_SHAPE, dtype=bool)
+        box_mask[y1:y2, x1:x2] = True
+        replace_mask = box_mask & valid
+        w_out = wa.copy()
+        w_out[replace_mask] = wb[replace_mask]
+        lam_eff = float(record["lam_eff"])
+        x = encode(w_out)
+        y = (
+            lam_eff * np.asarray(ya, dtype=np.float32)
+            + (1.0 - lam_eff) * np.asarray(yb, dtype=np.float32)
+        ).astype(np.float32)
+        return x, y
+    raise ValueError(f"Unsupported soft-mix mode '{mode}'")
+
+
+def build_soft_mix_manifest(
+    corpus: WaferCorpus,
+    comp_gen_train_ids: list[str],
+    mode: str,
+    ratio: float = 0.25,
+    alpha: float | None = None,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Generate a reproducible offline Mixup (B4) or CutMix (B5) manifest aligned to B2/B3 target count."""
+    mode_key = mode.strip().lower()
+    if mode_key not in ("mixup", "cutmix"):
+        raise ValueError(f"Unsupported soft-mix mode '{mode}'. Expected 'mixup' or 'cutmix'.")
+    eff_alpha = float(alpha if alpha is not None else (0.4 if mode_key == "mixup" else 1.0))
+    if eff_alpha <= 0.0:
+        raise ValueError(f"alpha must be positive, got {eff_alpha}")
+
+    rng = np.random.default_rng(seed)
+    train_id_set = set(comp_gen_train_ids)
+    target_total = int(round(ratio * len(comp_gen_train_ids)))
+    if target_total <= 0:
+        raise ValueError(f"Target soft-mix count must be positive, got {target_total}")
+
+    # Bucket comp_gen.train samples by exact valid wafer mask hash (strict mask match only per SPEC §6)
+    mask_buckets: dict[str, list[int]] = defaultdict(list)
+    idx_to_mask_hash: dict[int, str] = {}
+    for sid in comp_gen_train_ids:
+        idx = corpus.id_to_index[sid]
+        if int(corpus.orders[idx]) >= 3:
+            raise ValueError(f"High-order sample {sid} found inside comp_gen_train_ids!")
+        mh = hash_wafer((corpus.wafers[idx] != 0).astype(np.uint8))
+        mask_buckets[mh].append(idx)
+        idx_to_mask_hash[idx] = mh
+
+    eligible_buckets = [(mh, idxs) for mh, idxs in sorted(mask_buckets.items()) if len(idxs) >= 2]
+    if not eligible_buckets:
+        raise RuntimeError(f"Soft-mix ({mode_key}) block: no valid-mask bucket has >=2 training samples")
+
+    bucket_weights = np.array([len(idxs) * (len(idxs) - 1) for _, idxs in eligible_buckets], dtype=np.float64)
+    bucket_probs = bucket_weights / bucket_weights.sum()
+
+    used_pairs: set[tuple[str, str]] = set()
+    manifest: list[dict[str, Any]] = []
+    h, w = WAFER_SHAPE
+    prefix = "mix" if mode_key == "mixup" else "cut"
+
+    max_attempts = max(target_total * 40, 20_000)
+    attempts = 0
+    while len(manifest) < target_total and attempts < max_attempts:
+        attempts += 1
+        b_choice = int(rng.choice(len(eligible_buckets), p=bucket_probs))
+        mh, b_idxs = eligible_buckets[b_choice]
+        pos_a, pos_b = rng.choice(len(b_idxs), size=2, replace=False)
+        ia = int(b_idxs[int(pos_a)])
+        ib = int(b_idxs[int(pos_b)])
+        sid_a = corpus.sample_ids[ia]
+        sid_b = corpus.sample_ids[ib]
+        assert sid_a in train_id_set and sid_b in train_id_set
+
+        pair_key = (sid_a, sid_b) if sid_a < sid_b else (sid_b, sid_a)
+        if pair_key in used_pairs:
+            continue
+
+        ya = corpus.y[ia]
+        yb = corpus.y[ib]
+        legal, _ = is_legal_low_order_soft_pair(ya, yb)
+        if not legal:
+            continue
+
+        wa = corpus.wafers[ia]
+        wb = corpus.wafers[ib]
+        valid = wa != 0
+        if not np.array_equal(valid, wb != 0):
+            continue
+
+        union_order = int(np.logical_or(ya >= 0.5, yb >= 0.5).sum())
+        pair_id = f"{prefix}_{len(manifest):05d}"
+
+        if mode_key == "mixup":
+            lam = float(rng.beta(eff_alpha, eff_alpha))
+            lam = float(np.clip(lam, 1e-4, 1.0 - 1e-4))
+            y_mix = lam * ya + (1.0 - lam) * yb
+            rec: dict[str, Any] = {
+                "pair_id": pair_id,
+                "mode": "mixup",
+                "source_id_a": sid_a,
+                "source_id_b": sid_b,
+                "fine_class_a": corpus.fine_classes[ia],
+                "fine_class_b": corpus.fine_classes[ib],
+                "union_order": union_order,
+                "mask_hash": mh,
+                "seed": seed,
+                "alpha": eff_alpha,
+                "lam": round(lam, 8),
+                "label": [round(float(v), 6) for v in y_mix.tolist()],
+            }
+        else:
+            valid_area = int(valid.sum())
+            if valid_area <= 1:
+                continue
+            chosen_box: list[int] | None = None
+            chosen_replaced = 0
+            chosen_lam_raw = 0.0
+            for _ in range(20):
+                lam_raw = float(rng.beta(eff_alpha, eff_alpha))
+                cut_ratio = math.sqrt(max(0.0, 1.0 - lam_raw))
+                cut_h = max(1, int(round(h * cut_ratio)))
+                cut_w = max(1, int(round(w * cut_ratio)))
+                cy = int(rng.integers(0, h))
+                cx = int(rng.integers(0, w))
+                y1 = max(0, cy - cut_h // 2)
+                y2 = min(h, cy + (cut_h - cut_h // 2))
+                x1 = max(0, cx - cut_w // 2)
+                x2 = min(w, cx + (cut_w - cut_w // 2))
+                if y2 <= y1 or x2 <= x1:
+                    continue
+                box_mask = np.zeros(WAFER_SHAPE, dtype=bool)
+                box_mask[y1:y2, x1:x2] = True
+                replaced_area = int((box_mask & valid).sum())
+                if 0 < replaced_area < valid_area:
+                    chosen_box = [int(y1), int(y2), int(x1), int(x2)]
+                    chosen_replaced = replaced_area
+                    chosen_lam_raw = lam_raw
+                    break
+            if chosen_box is None:
+                continue
+            lam_eff = 1.0 - (chosen_replaced / float(valid_area))
+            y_mix = lam_eff * ya + (1.0 - lam_eff) * yb
+            rec = {
+                "pair_id": pair_id,
+                "mode": "cutmix",
+                "source_id_a": sid_a,
+                "source_id_b": sid_b,
+                "fine_class_a": corpus.fine_classes[ia],
+                "fine_class_b": corpus.fine_classes[ib],
+                "union_order": union_order,
+                "mask_hash": mh,
+                "seed": seed,
+                "alpha": eff_alpha,
+                "lam_raw": round(chosen_lam_raw, 8),
+                "box": chosen_box,
+                "valid_area": valid_area,
+                "replaced_area": chosen_replaced,
+                "lam_eff": round(lam_eff, 8),
+                "label": [round(float(v), 6) for v in y_mix.tolist()],
+            }
+
+        used_pairs.add(pair_key)
+        manifest.append(rec)
+
+    if not manifest:
+        raise RuntimeError(f"Soft-mix ({mode_key}) block: failed to generate any legal low-order pairs")
+
+    lams = [float(r["lam"] if mode_key == "mixup" else r["lam_eff"]) for r in manifest]
+    qa_summary = {
+        "mode": mode_key,
+        "alpha": eff_alpha,
+        "seed": seed,
+        "ratio": ratio,
+        "target_count": target_total,
+        "actual_count": len(manifest),
+        "shortfall": int(target_total - len(manifest)),
+        "mean_lam": round(float(np.mean(lams)), 4),
+        "min_lam": round(float(np.min(lams)), 4),
+        "max_lam": round(float(np.max(lams)), 4),
+        "by_union_order": {
+            str(o): sum(1 for r in manifest if int(r["union_order"]) == o) for o in (0, 1, 2)
+        },
+        "pairs_fingerprint": compute_pairs_fingerprint(manifest),
+    }
+
+    return {
+        "pairs": manifest,
+        "pair_ids": [r["pair_id"] for r in manifest],
+        "qa_summary": qa_summary,
+    }
+
+
+def verify_soft_mix_manifest(
+    corpus: WaferCorpus,
+    split_data: dict[str, Any],
+    pairs_path: str | Path,
+    augmentation: str,
+    expected_alpha: float | None = None,
+) -> dict[str, Any]:
+    """Strictly verify an offline B4 (Mixup) or B5 (CutMix) manifest against raw corpus & comp_gen split."""
+    mode_key = augmentation.strip().lower()
+    if mode_key not in ("mixup", "cutmix"):
+        raise ValueError(f"Unsupported soft-mix augmentation: '{augmentation}'")
+
+    pairs = load_pairs_manifest(pairs_path)
+    pair_ids = [str(r["pair_id"]) for r in pairs]
+    if len(set(pair_ids)) != len(pair_ids):
+        raise ValueError(f"Soft-mix manifest '{pairs_path}' contains duplicate pair_id entries")
+
+    raw_train_set = set(split_data["train_ids"])
+    h, w = WAFER_SHAPE
+    for r in pairs:
+        if str(r.get("mode", "")).strip().lower() != mode_key:
+            raise ValueError(
+                f"Soft-mix manifest record '{r.get('pair_id')}' mode='{r.get('mode')}' "
+                f"does not match augmentation='{mode_key}'"
+            )
+        sid_a = str(r["source_id_a"])
+        sid_b = str(r["source_id_b"])
+        if sid_a == sid_b:
+            raise ValueError(f"Soft-mix pair '{r['pair_id']}' mixes identical sample '{sid_a}'")
+        if sid_a not in raw_train_set or sid_b not in raw_train_set:
+            raise ValueError(
+                f"Soft-mix pair '{r['pair_id']}' references non-training source(s): ({sid_a}, {sid_b})"
+            )
+        ia = corpus.id_to_index[sid_a]
+        ib = corpus.id_to_index[sid_b]
+        if int(corpus.orders[ia]) >= 3 or int(corpus.orders[ib]) >= 3:
+            raise ValueError(f"Soft-mix pair '{r['pair_id']}' references high-order source(s)")
+        legal, reason = is_legal_low_order_soft_pair(corpus.y[ia], corpus.y[ib])
+        if not legal:
+            raise ValueError(f"Illegal soft-mix pair '{r['pair_id']}': {reason}")
+
+        va = corpus.wafers[ia] != 0
+        vb = corpus.wafers[ib] != 0
+        if not np.array_equal(va, vb):
+            raise ValueError(f"Soft-mix pair '{r['pair_id']}' source valid masks do not match")
+        if "mask_hash" in r and hash_wafer(va.astype(np.uint8)) != str(r["mask_hash"]):
+            raise ValueError(f"Soft-mix pair '{r['pair_id']}' mask_hash mismatch against raw corpus")
+        if expected_alpha is not None and "alpha" in r:
+            if abs(float(r["alpha"]) - float(expected_alpha)) > 1e-6:
+                raise ValueError(
+                    f"Soft-mix pair '{r['pair_id']}' alpha={r['alpha']} != config alpha={expected_alpha}"
+                )
+
+        if mode_key == "mixup":
+            lam = float(r["lam"])
+            if not (0.0 < lam < 1.0):
+                raise ValueError(f"Mixup pair '{r['pair_id']}' has invalid lam={lam}")
+            exp_y = lam * corpus.y[ia] + (1.0 - lam) * corpus.y[ib]
+        else:
+            box = r.get("box")
+            if not isinstance(box, list) or len(box) != 4:
+                raise ValueError(f"CutMix pair '{r['pair_id']}' has invalid box={box}")
+            y1, y2, x1, x2 = (int(v) for v in box)
+            if not (0 <= y1 < y2 <= h and 0 <= x1 < x2 <= w):
+                raise ValueError(f"CutMix pair '{r['pair_id']}' box out of bounds: {box}")
+            box_mask = np.zeros(WAFER_SHAPE, dtype=bool)
+            box_mask[y1:y2, x1:x2] = True
+            valid_area = int(va.sum())
+            replaced_area = int((box_mask & va).sum())
+            if replaced_area <= 0 or replaced_area >= valid_area:
+                raise ValueError(
+                    f"CutMix pair '{r['pair_id']}' degenerate replaced_area={replaced_area}/{valid_area}"
+                )
+            if "valid_area" in r and int(r["valid_area"]) != valid_area:
+                raise ValueError(f"CutMix pair '{r['pair_id']}' valid_area mismatch")
+            if "replaced_area" in r and int(r["replaced_area"]) != replaced_area:
+                raise ValueError(f"CutMix pair '{r['pair_id']}' replaced_area mismatch")
+            lam_eff = 1.0 - (replaced_area / float(valid_area))
+            if abs(float(r["lam_eff"]) - lam_eff) > 1e-6:
+                raise ValueError(
+                    f"CutMix pair '{r['pair_id']}' lam_eff={r['lam_eff']} != recomputed {lam_eff:.8f}"
+                )
+            exp_y = lam_eff * corpus.y[ia] + (1.0 - lam_eff) * corpus.y[ib]
+
+        got_y = np.asarray(r["label"], dtype=np.float32)
+        if got_y.shape != (NUM_CLASSES,) or not np.allclose(got_y, exp_y, atol=1e-5):
+            raise ValueError(f"Soft-mix pair '{r['pair_id']}' label mismatch against recomputed soft target")
+        if int((got_y > 0).sum()) > 2:
+            raise ValueError(f"Soft-mix pair '{r['pair_id']}' soft label support exceeds 2")
+
+    pairs_fp = compute_pairs_fingerprint(pairs)
+    return {
+        "pairs": pairs,
+        "pairs_fingerprint": pairs_fp,
+        "synthetic_fingerprint": pairs_fp,
+        "num_pairs": len(pairs),
+    }
+
+
+def save_soft_mix_artifacts(
+    result: dict[str, Any],
+    mode: str,
+    out_dir: Path | None = None,
+    dataset_fingerprint: str | None = None,
+    split_fingerprint: str | None = None,
+    mirror_to_repo: bool | None = None,
+) -> dict[str, Path]:
+    """Save offline B4/B5 manifest JSONL & QA summary to Drive and mirror lightweight manifests to repo."""
+    mode_key = mode.strip().lower()
+    if mode_key == "mixup":
+        pairs_name, qa_name = "b4_mixup_pairs.jsonl", "b4_qa_summary.json"
+    elif mode_key == "cutmix":
+        pairs_name, qa_name = "b5_cutmix_pairs.jsonl", "b5_qa_summary.json"
+    else:
+        raise ValueError(f"Unsupported soft-mix mode '{mode}'")
+
+    drive_syn = out_dir or (get_drive_root(create=True) / "synthetic")
+    drive_syn.mkdir(parents=True, exist_ok=True)
+    should_mirror = (out_dir is None) if mirror_to_repo is None else mirror_to_repo
+    repo_syn = REPO_ROOT / "synthetic"
+
+    qa_doc = dict(result["qa_summary"])
+    if dataset_fingerprint:
+        qa_doc["dataset_fingerprint"] = dataset_fingerprint
+    if split_fingerprint:
+        qa_doc["split_fingerprint"] = split_fingerprint
+
+    jsonl_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in result["pairs"]) + "\n"
+    qa_text = json.dumps(qa_doc, indent=2, ensure_ascii=False)
+
+    pairs_drive = drive_syn / pairs_name
+    qa_drive = drive_syn / qa_name
+    atomic_write_text(pairs_drive, jsonl_text)
+    atomic_write_text(qa_drive, qa_text)
+
+    if should_mirror and drive_syn.resolve() != repo_syn.resolve():
+        repo_syn.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(repo_syn / pairs_name, jsonl_text)
+        atomic_write_text(repo_syn / qa_name, qa_text)
+
+    return {
+        "pairs_jsonl": pairs_drive,
+        "qa_json": qa_drive,
+    }
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate paired B2/B3 offline synthetic 2-mixed datasets")
+    parser = argparse.ArgumentParser(
+        description="Generate paired B2/B3 offline synthetic datasets or B4/B5 soft-mix manifests"
+    )
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default="union",
+        choices=["union", "mixup", "cutmix", "soft_all"],
+        help="Generation mode: 'union' (B2/B3), 'mixup' (B4), 'cutmix' (B5), or 'soft_all' (B4+B5)",
+    )
     parser.add_argument("--data", type=str, default="data/raw.npz")
     parser.add_argument("--split", type=str, default="splits/comp_gen.json")
     parser.add_argument("--ratio", type=float, default=0.25)
     parser.add_argument("--max-area", type=int, default=1)
+    parser.add_argument("--mixup-alpha", type=float, default=0.4)
+    parser.add_argument("--cutmix-alpha", type=float, default=1.0)
     parser.add_argument("--no-iou-fallback", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -675,21 +1084,43 @@ def main() -> None:
     comp_gen = json.loads(split_path.read_text(encoding="utf-8"))
     verify_split_integrity(corpus, comp_gen, split_file=split_path)
 
-    res = build_pairs(
-        corpus,
-        comp_gen["train_ids"],
-        ratio=args.ratio,
-        max_area=args.max_area,
-        allow_iou_fallback=not args.no_iou_fallback,
-        seed=args.seed,
-    )
-    paths = save_synthetic_artifacts(
-        res,
-        dataset_fingerprint=corpus.dataset_fingerprint,
-        split_fingerprint=comp_gen["split_fingerprint"],
-    )
-    print("Saved paired synthetic pools:", {k: str(v) for k, v in paths.items()})
-    print("QA Summary:", json.dumps(res["qa_summary"], indent=2, ensure_ascii=False))
+    if args.mode == "union":
+        res = build_pairs(
+            corpus,
+            comp_gen["train_ids"],
+            ratio=args.ratio,
+            max_area=args.max_area,
+            allow_iou_fallback=not args.no_iou_fallback,
+            seed=args.seed,
+        )
+        paths = save_synthetic_artifacts(
+            res,
+            dataset_fingerprint=corpus.dataset_fingerprint,
+            split_fingerprint=comp_gen["split_fingerprint"],
+        )
+        print("Saved paired synthetic pools:", {k: str(v) for k, v in paths.items()})
+        print("QA Summary:", json.dumps(res["qa_summary"], indent=2, ensure_ascii=False))
+        return
+
+    modes = ["mixup", "cutmix"] if args.mode == "soft_all" else [args.mode]
+    for m in modes:
+        alpha = args.mixup_alpha if m == "mixup" else args.cutmix_alpha
+        res = build_soft_mix_manifest(
+            corpus,
+            comp_gen["train_ids"],
+            mode=m,
+            ratio=args.ratio,
+            alpha=alpha,
+            seed=args.seed,
+        )
+        paths = save_soft_mix_artifacts(
+            res,
+            mode=m,
+            dataset_fingerprint=corpus.dataset_fingerprint,
+            split_fingerprint=comp_gen["split_fingerprint"],
+        )
+        print(f"Saved {m} manifest:", {k: str(v) for k, v in paths.items()})
+        print(f"{m} QA Summary:", json.dumps(res["qa_summary"], indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

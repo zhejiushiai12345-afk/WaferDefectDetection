@@ -1,0 +1,20 @@
+{
+  "mode": "cutmix",
+  "alpha": 1.0,
+  "seed": 42,
+  "ratio": 0.25,
+  "target_count": 2253,
+  "actual_count": 2253,
+  "shortfall": 0,
+  "mean_lam": 0.6409,
+  "min_lam": 0.0136,
+  "max_lam": 0.9995,
+  "by_union_order": {
+    "0": 34,
+    "1": 647,
+    "2": 1572
+  },
+  "pairs_fingerprint": "ca74d4e951e7f87e",
+  "dataset_fingerprint": "fedda62cc26cdb67",
+  "split_fingerprint": "4bc5da55f847e321"
+}
