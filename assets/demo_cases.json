@@ -1,0 +1,87 @@
+{
+  "version": "2.2",
+  "split": "test",
+  "note": "Curated post-D6 representative test cases covering orders 0-4, Scratch, NF, denoising gain, and failure cases.",
+  "cases": [
+    {
+      "case_id": "case_01",
+      "sample_id": "wm_33877",
+      "split": "test",
+      "fine_class": "Normal",
+      "order": 0,
+      "unseen_in_group_b": false,
+      "title": "wm_33877 | Normal (0阶) — 正常晶圆",
+      "description": "0阶正常样本，全模型正确输出全零标签（未检出已知缺陷）。"
+    },
+    {
+      "case_id": "case_02",
+      "sample_id": "wm_34891",
+      "split": "test",
+      "fine_class": "NF",
+      "order": 1,
+      "unseen_in_group_b": false,
+      "title": "wm_34891 | NF (1阶) — 少数类 Near-full",
+      "description": "1阶极少数类 NF（测试集仅15例），展示不平衡治理与识别效果。"
+    },
+    {
+      "case_id": "case_03",
+      "sample_id": "wm_37020",
+      "split": "test",
+      "fine_class": "S",
+      "order": 1,
+      "unseen_in_group_b": false,
+      "title": "wm_37020 | S (1阶) — 单缺陷划痕 Scratch",
+      "description": "1阶细长划痕缺陷 S，可用于观察多标签 Grad-CAM 空间响应。"
+    },
+    {
+      "case_id": "case_04",
+      "sample_id": "wm_11001",
+      "split": "test",
+      "fine_class": "C+S",
+      "order": 2,
+      "unseen_in_group_b": false,
+      "title": "wm_11001 | C+S (2阶) — 二混合低阶",
+      "description": "2阶混合缺陷（B组训练可见二阶组合），全模型稳定识别。"
+    },
+    {
+      "case_id": "case_05",
+      "sample_id": "wm_00015",
+      "split": "test",
+      "fine_class": "C+EL+S",
+      "order": 3,
+      "unseen_in_group_b": true,
+      "title": "wm_00015 | C+EL+S (3阶) — 未见3阶·去噪收益例",
+      "description": "B组训练未见3阶组合（含划痕S）：直接并集B2漏检，去噪并集B3完全命中。"
+    },
+    {
+      "case_id": "case_06",
+      "sample_id": "wm_13001",
+      "split": "test",
+      "fine_class": "D+EL+S",
+      "order": 3,
+      "unseen_in_group_b": true,
+      "title": "wm_13001 | D+EL+S (3阶) — 未见3阶·组合泛化成功",
+      "description": "B组训练未见3阶组合（含Donut），低阶模型成功解耦出全部3种叠加缺陷。"
+    },
+    {
+      "case_id": "case_07",
+      "sample_id": "wm_05003",
+      "split": "test",
+      "fine_class": "C+EL+L+S",
+      "order": 4,
+      "unseen_in_group_b": true,
+      "title": "wm_05003 | C+EL+L+S (4阶) — 未见4阶·高阶泛化成功",
+      "description": "B组训练未见4阶最复杂组合：B2失败，去噪B3与Mixup B4均完整检出全部4类。"
+    },
+    {
+      "case_id": "case_08",
+      "sample_id": "wm_05009",
+      "split": "test",
+      "fine_class": "C+EL+L+S",
+      "order": 4,
+      "unseen_in_group_b": true,
+      "title": "wm_05009 | C+EL+L+S (4阶) — 未见4阶·典型失败案例",
+      "description": "高阶叠加遮挡导致的典型漏检失败例：全数据A2全对，低阶B组存在漏报。"
+    }
+  ]
+}
