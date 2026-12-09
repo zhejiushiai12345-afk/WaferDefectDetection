@@ -2,8 +2,33 @@
 
 基于深度学习的混合型晶圆图缺陷模式识别与低阶合成泛化研究系统（MixedWM38 8维多标签识别 + WaferScope Streamlit 分析平台）。
 
+## 队友快速查收导览
+
+如果你只需要**查阅项目方案、实验结论和图表**，直接在 GitHub 网页端按以下顺序浏览即可（无需配置 Python 环境）：
+
+| 查收目标 | 推荐阅读入口 | 说明 |
+| :--- | :--- | :--- |
+| 项目背景与立项方案 | [`docs/计划书.docx`](docs/计划书.docx) / [`docs/PRD.md`](docs/PRD.md) | 课程计划书原稿与产品需求规范 |
+| 技术方案与任务拆解 | [`docs/SPEC.md`](docs/SPEC.md) / [`docs/TASKS.md`](docs/TASKS.md) | 数据划分、模型与评测协议、分工清单 |
+| 全部实验流水与最终测试指标 | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) | A1–A5、B1–B5、诊断对照与代理实验汇总表 |
+| 深度误差分析与域偏移诊断 | [`docs/ERROR_ANALYSIS.md`](docs/ERROR_ANALYSIS.md) | 逐样本误差分解、域偏移定量审计与可复现统计 |
+| 结果图表与汇总 CSV | [`results/error_analysis/`](results/error_analysis/) / [`results/proxy_ls_eval/`](results/proxy_ls_eval/) | 包含可视化图（如 [`ls_prototype_gallery.png`](results/error_analysis/ls_prototype_gallery.png)）及各维度统计表 |
+
+> **如何本地查看代码 / 离线运行测试**：
+> - 克隆仓库（或点击网页右上角 `Code → Download ZIP` 下载压缩包）：
+>   ```bash
+>   git clone https://github.com/zhejiushiai12345-afk/WaferDefectDetection.git
+>   cd WaferDefectDetection
+>   pip install -r requirements.txt
+>   pytest -q
+>   ```
+> - **关于大文件说明**：为保持仓库轻量（< 8 MB），原始数据集 `data/raw.npz`、合成样本 `.npz` 及模型权重 `best.pth` **不包含在 Git 仓库中**，统一存放于共享网盘 / Google Drive（`WaferDefectDetection_Drive`）。如需本地运行完整推理或复现训练，请联系仓库维护者获取共享目录链接。
+
+---
+
 - 产品与实验规范：[docs/PRD.md](docs/PRD.md) ｜ [docs/SPEC.md](docs/SPEC.md) ｜ [docs/TASKS.md](docs/TASKS.md)
 - 实验流水记录：[docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)
+- 误差与域偏移分析：[docs/ERROR_ANALYSIS.md](docs/ERROR_ANALYSIS.md)
 - Agent 协同规范：[AGENTS.md](AGENTS.md) ｜ Colab 技能：[.agents/skills/colab-runner/SKILL.md](.agents/skills/colab-runner/SKILL.md)
 
 ---
