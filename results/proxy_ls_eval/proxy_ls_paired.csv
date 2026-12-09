@@ -1,0 +1,16 @@
+decode_mode,scope,arm_a,arm_b,both_correct,a_correct_b_wrong,b_correct_a_wrong,both_wrong,net_diff,emr_diff_pp
+raw,held_out_real_LS_200,P_LS_local_or,P_LS_none,155,21,0,24,21,10.5
+raw,held_out_real_LS_200,P_LS_local_or,P_LS_rand_or,147,29,7,17,22,11.0
+raw,held_out_real_LS_200,P_LS_local_or,P_LS_full_or,152,24,4,20,20,10.0
+raw,held_out_real_LS_200,P_LS_rand_or,P_LS_none,132,22,23,23,-1,-0.5
+raw,held_out_real_LS_200,P_LS_full_or,P_LS_none,143,13,12,32,1,0.5
+val_threshold,held_out_real_LS_200,P_LS_local_or,P_LS_none,173,10,0,17,10,5.0
+val_threshold,held_out_real_LS_200,P_LS_local_or,P_LS_rand_or,170,13,4,13,9,4.5
+val_threshold,held_out_real_LS_200,P_LS_local_or,P_LS_full_or,162,21,0,17,21,10.5
+val_threshold,held_out_real_LS_200,P_LS_rand_or,P_LS_none,164,10,9,17,1,0.5
+val_threshold,held_out_real_LS_200,P_LS_full_or,P_LS_none,160,2,13,25,-11,-5.5
+val_threshold+constraint,held_out_real_LS_200,P_LS_local_or,P_LS_none,173,10,0,17,10,5.0
+val_threshold+constraint,held_out_real_LS_200,P_LS_local_or,P_LS_rand_or,170,13,4,13,9,4.5
+val_threshold+constraint,held_out_real_LS_200,P_LS_local_or,P_LS_full_or,162,21,0,17,21,10.5
+val_threshold+constraint,held_out_real_LS_200,P_LS_rand_or,P_LS_none,164,10,9,17,1,0.5
+val_threshold+constraint,held_out_real_LS_200,P_LS_full_or,P_LS_none,160,2,13,25,-11,-5.5
