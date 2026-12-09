@@ -1,0 +1,4 @@
+seed,decode_mode,scope,arm_a,arm_b,both_correct,a_correct_b_wrong,b_correct_a_wrong,both_wrong,net_diff,emr_diff_pp,mcnemar_exact_p,single_L_fp_S_a,single_L_fp_S_b,single_L_fp_S_delta
+43,raw,held_out_real_LS_200,P_LS_local_or,P_LS_none,157,17,0,26,17,8.5,1.526e-05,0,0,0
+43,val_threshold,held_out_real_LS_200,P_LS_local_or,P_LS_none,171,9,4,16,5,2.5,0.2668457,0,0,0
+43,val_threshold+constraint,held_out_real_LS_200,P_LS_local_or,P_LS_none,171,9,4,16,5,2.5,0.2668457,0,0,0

@@ -1,0 +1,7 @@
+seed,experiment,run_id,git_commit,device,best_step,aug_drawn,decode_mode,val_macro_ap,val_emr,ls_n,ls_emr,ls_exact,ls_fn_S,ls_fn_S_rate,ls_fn_L,ls_fn_L_rate,ls_extra_fp_samples,single_L_n,single_L_emr,single_L_fp_S,single_L_fp_S_rate,single_L_fn_L,single_S_n,single_S_emr,single_S_fn_S,thr_L,thr_S
+43,P_LS_none,run_20261209_162527,7060447,NVIDIA L4,1863,0,raw,0.999647,0.981518,200,0.785,157,27,0.135,16,0.08,0,100,0.99,0,0.0,1,100,1.0,0,0.125,0.05
+43,P_LS_none,run_20261209_162527,7060447,NVIDIA L4,1863,0,val_threshold,0.999647,0.991508,200,0.875,175,17,0.085,8,0.04,0,100,0.99,0,0.0,1,100,0.99,0,0.125,0.05
+43,P_LS_none,run_20261209_162527,7060447,NVIDIA L4,1863,0,val_threshold+constraint,0.999647,0.991508,200,0.875,175,17,0.085,8,0.04,0,100,0.99,0,0.0,1,100,0.99,0,0.125,0.05
+43,P_LS_local_or,run_20261209_163041,7060447,NVIDIA L4,1449,5879,raw,0.999654,0.977522,200,0.87,174,20,0.1,6,0.03,0,100,0.99,0,0.0,1,100,1.0,0,0.01,0.3
+43,P_LS_local_or,run_20261209_163041,7060447,NVIDIA L4,1449,5879,val_threshold,0.999654,0.991508,200,0.9,180,17,0.085,3,0.015,1,100,1.0,0,0.0,0,100,0.99,0,0.01,0.3
+43,P_LS_local_or,run_20261209_163041,7060447,NVIDIA L4,1449,5879,val_threshold+constraint,0.999654,0.991508,200,0.9,180,17,0.085,3,0.015,1,100,1.0,0,0.0,0,100,0.99,0,0.01,0.3
