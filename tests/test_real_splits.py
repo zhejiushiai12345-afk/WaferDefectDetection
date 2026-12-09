@@ -7,7 +7,8 @@ import json
 import numpy as np
 import pytest
 
-from src.dataset import load_data, verify_splits
+from src.augment import verify_synthetic_pool
+from src.dataset import load_data, verify_split_integrity, verify_splits
 from src.paths import REPO_ROOT, resolve_data_path
 
 
@@ -21,8 +22,13 @@ def test_real_frozen_splits_and_paired_manifest() -> None:
     assert corpus.wafers.shape == (38015, 52, 52)
     assert np.all(np.isin(corpus.wafers, [0, 1, 2]))
 
-    std = json.loads((REPO_ROOT / "splits" / "standard.json").read_text(encoding="utf-8"))
-    cg = json.loads((REPO_ROOT / "splits" / "comp_gen.json").read_text(encoding="utf-8"))
+    std_file = REPO_ROOT / "splits" / "standard.json"
+    cg_file = REPO_ROOT / "splits" / "comp_gen.json"
+    std = json.loads(std_file.read_text(encoding="utf-8"))
+    cg = json.loads(cg_file.read_text(encoding="utf-8"))
+
+    verify_split_integrity(corpus, std, split_file=std_file)
+    verify_split_integrity(corpus, cg, split_file=cg_file)
 
     res = verify_splits(corpus, std, cg)
     assert res["ok"] is True
@@ -42,3 +48,32 @@ def test_real_frozen_splits_and_paired_manifest() -> None:
             assert r["source_id_a"] in b_train_set
             assert r["source_id_b"] in b_train_set
             assert sum(r["label"]) == 2
+
+        b2_npz = resolve_data_path("synthetic/B2.npz")
+        b3_npz = resolve_data_path("synthetic/B3.npz")
+        if b2_npz.exists() and b3_npz.exists():
+            with np.load(b2_npz, allow_pickle=False) as z2:
+                info_b2 = verify_synthetic_pool(
+                    corpus=corpus,
+                    split_data=cg,
+                    syn_wafers=z2["wafers"].astype(np.uint8),
+                    syn_y=z2["y"].astype(np.float32),
+                    syn_ids=[str(s) for s in z2["pair_ids"].tolist()],
+                    pairs_path=pairs_file,
+                    augmentation="union_direct",
+                    expected_max_area=1,
+                )
+            with np.load(b3_npz, allow_pickle=False) as z3:
+                info_b3 = verify_synthetic_pool(
+                    corpus=corpus,
+                    split_data=cg,
+                    syn_wafers=z3["wafers"].astype(np.uint8),
+                    syn_y=z3["y"].astype(np.float32),
+                    syn_ids=[str(s) for s in z3["pair_ids"].tolist()],
+                    pairs_path=pairs_file,
+                    augmentation="union_denoised",
+                    expected_max_area=1,
+                )
+            assert info_b2["pairs_fingerprint"] == info_b3["pairs_fingerprint"]
+            assert info_b2["num_pairs"] == info_b3["num_pairs"] == 2253
+            assert info_b2["synthetic_fingerprint"] != info_b3["synthetic_fingerprint"]

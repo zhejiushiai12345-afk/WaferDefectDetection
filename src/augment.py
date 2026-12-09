@@ -11,6 +11,7 @@ Implements:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from collections import defaultdict
 from pathlib import Path
@@ -19,9 +20,16 @@ from typing import Any
 import numpy as np
 from scipy.ndimage import label as cc_label
 
-from src import LABEL_ORDER, NUM_CLASSES
-from src.dataset import WaferCorpus, hash_wafer, label_to_fine_class, load_data, validate_wafer
-from src.paths import REPO_ROOT, atomic_copy, get_drive_root
+from src import LABEL_ORDER, NUM_CLASSES, WAFER_SHAPE
+from src.dataset import (
+    WaferCorpus,
+    hash_wafer,
+    label_to_fine_class,
+    load_data,
+    validate_wafer,
+    verify_split_integrity,
+)
+from src.paths import REPO_ROOT, atomic_copy, atomic_write_text, get_drive_root, resolve_data_path
 
 ALLOWED_SINGLE_SOURCES = ("C", "D", "EL", "ER", "L", "S")
 FORBIDDEN_PAIRS = frozenset({frozenset({"C", "D"}), frozenset({"EL", "ER"})})
@@ -362,30 +370,284 @@ def build_pairs(
     }
 
 
-def save_synthetic_artifacts(result: dict[str, Any], out_dir: Path | None = None) -> dict[str, Path]:
+def compute_pairs_fingerprint(pairs: list[dict[str, Any]]) -> str:
+    """Compute canonical OS-independent 16-char SHA-256 fingerprint over ordered synthetic pair records."""
+    canonical = [
+        [
+            str(r["pair_id"]),
+            str(r["source_id_a"]),
+            str(r["source_id_b"]),
+            str(r["class_a"]),
+            str(r["class_b"]),
+            [int(v) for v in r["label"]],
+            str(r.get("mask_hash", "")),
+            int(r.get("max_area", 0)),
+            int(r.get("b2_fails", -1)),
+            int(r.get("b3_fails", -1)),
+            int(r.get("deleted_pixels", -1)),
+        ]
+        for r in pairs
+    ]
+    return hashlib.sha256(json.dumps(canonical, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
+
+def compute_synthetic_pool_fingerprint(wafers: np.ndarray, y: np.ndarray, pair_ids: list[str]) -> str:
+    """Compute 16-char SHA-256 fingerprint over a synthetic pool's wafers, labels, and ordered pair IDs."""
+    h = hashlib.sha256()
+    h.update(np.ascontiguousarray(wafers.astype(np.uint8, copy=False)).tobytes())
+    h.update(np.ascontiguousarray(y.astype(np.float32, copy=False)).tobytes())
+    h.update(json.dumps([str(s) for s in pair_ids], separators=(",", ":")).encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def resolve_pairs_manifest_path(pairs_path: str | Path) -> Path:
+    """Resolve `pairs.jsonl` preferring explicit path > frozen repo manifest > Drive/cache."""
+    p = Path(pairs_path)
+    if p.is_absolute():
+        return resolve_data_path(p)
+    repo_candidate = REPO_ROOT / p
+    if repo_candidate.exists():
+        return repo_candidate
+    return resolve_data_path(p)
+
+
+def load_pairs_manifest(pairs_path: str | Path) -> list[dict[str, Any]]:
+    """Load ordered synthetic pair records from a JSONL manifest."""
+    resolved = resolve_pairs_manifest_path(pairs_path)
+    if not resolved.exists():
+        raise FileNotFoundError(f"Synthetic pairs manifest not found at {resolved}")
+    rows = [
+        json.loads(line)
+        for line in resolved.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if not rows:
+        raise ValueError(f"Synthetic pairs manifest at {resolved} is empty")
+    return rows
+
+
+def verify_synthetic_pool(
+    corpus: WaferCorpus,
+    split_data: dict[str, Any],
+    syn_wafers: np.ndarray,
+    syn_y: np.ndarray,
+    syn_ids: list[str],
+    pairs_path: str | Path,
+    augmentation: str,
+    expected_max_area: int | None = None,
+    npz_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Strictly verify a B2/B3 synthetic .npz pool against the frozen pairs manifest, split, and raw corpus."""
+    if augmentation not in ("union_direct", "union_denoised"):
+        raise ValueError(f"Unsupported synthetic augmentation mode: '{augmentation}'")
+
+    pairs = load_pairs_manifest(pairs_path)
+    expected_ids = [str(r["pair_id"]) for r in pairs]
+    if len(set(expected_ids)) != len(expected_ids):
+        raise ValueError("Synthetic pairs manifest contains duplicate pair_id entries")
+
+    if len(syn_wafers) != len(pairs) or len(syn_y) != len(pairs) or len(syn_ids) != len(pairs):
+        raise ValueError(
+            f"Synthetic pool count mismatch against {pairs_path}: "
+            f"wafers={len(syn_wafers)}, y={len(syn_y)}, pair_ids={len(syn_ids)}, manifest={len(pairs)}"
+        )
+
+    if list(syn_ids) != expected_ids:
+        for i, (got_id, exp_id) in enumerate(zip(syn_ids, expected_ids)):
+            if got_id != exp_id:
+                raise ValueError(
+                    f"Synthetic pair_id/order mismatch at index {i}: npz='{got_id}' vs manifest='{exp_id}'"
+                )
+
+    if syn_wafers.ndim != 3 or syn_wafers.shape[1:] != WAFER_SHAPE:
+        raise ValueError(f"Invalid synthetic wafers shape {syn_wafers.shape}; expected (N, 52, 52)")
+    if np.any((syn_wafers < 0) | (syn_wafers > 2)):
+        raise ValueError("Synthetic wafers contain illegal values outside {0, 1, 2}")
+    if not np.all((syn_wafers != 0).any(axis=(1, 2))):
+        raise ValueError("Synthetic pool contains wafer(s) with empty valid region")
+    if not np.all((syn_wafers == 2).any(axis=(1, 2))):
+        raise ValueError("Synthetic pool contains wafer(s) with zero failed dies")
+
+    expected_y = np.array([r["label"] for r in pairs], dtype=np.float32)
+    if syn_y.shape != expected_y.shape:
+        raise ValueError(f"Synthetic label shape mismatch: {syn_y.shape} vs {expected_y.shape}")
+    if not np.array_equal(syn_y >= 0.5, expected_y >= 0.5):
+        mismatch_idxs = np.where(np.any((syn_y >= 0.5) != (expected_y >= 0.5), axis=1))[0][:5].tolist()
+        raise ValueError(
+            f"Synthetic labels in .npz do not match {pairs_path} at indices {mismatch_idxs}"
+        )
+    if not np.all((syn_y >= 0.5).sum(axis=1) == 2):
+        raise ValueError("All B2/B3 synthetic samples must be strictly order-2 labels")
+
+    raw_train_set = set(split_data["train_ids"])
+    idx_a_list: list[int] = []
+    idx_b_list: list[int] = []
+    for i, r in enumerate(pairs):
+        sid_a = str(r["source_id_a"])
+        sid_b = str(r["source_id_b"])
+        if sid_a not in raw_train_set or sid_b not in raw_train_set:
+            raise ValueError(
+                f"Synthetic pair '{r['pair_id']}' references non-training source(s): ({sid_a}, {sid_b})"
+            )
+        ia = corpus.id_to_index[sid_a]
+        ib = corpus.id_to_index[sid_b]
+        if int(corpus.orders[ia]) != 1 or int(corpus.orders[ib]) != 1:
+            raise ValueError(
+                f"Synthetic pair '{r['pair_id']}' sources must be single-defect (order=1): ({sid_a}, {sid_b})"
+            )
+        cls_a = str(r["class_a"])
+        cls_b = str(r["class_b"])
+        if corpus.fine_classes[ia] != cls_a or corpus.fine_classes[ib] != cls_b:
+            raise ValueError(
+                f"Synthetic pair '{r['pair_id']}' source class mismatch against raw corpus: "
+                f"manifest=({cls_a},{cls_b}) vs corpus=({corpus.fine_classes[ia]},{corpus.fine_classes[ib]})"
+            )
+        legal, reason = is_legal_two_mix_pair(cls_a, cls_b)
+        if not legal:
+            raise ValueError(f"Illegal synthetic pair '{r['pair_id']}': {reason}")
+        expected_or = np.logical_or(corpus.y[ia] >= 0.5, corpus.y[ib] >= 0.5).astype(int)
+        if not np.array_equal(expected_or, np.asarray(r["label"], dtype=int)):
+            raise ValueError(
+                f"Synthetic pair '{r['pair_id']}' label {r['label']} does not equal OR of sources ({sid_a}, {sid_b})"
+            )
+        if expected_max_area is not None and expected_max_area > 0 and "max_area" in r:
+            if int(r["max_area"]) != int(expected_max_area):
+                raise ValueError(
+                    f"Synthetic pair '{r['pair_id']}' max_area={r['max_area']} "
+                    f"does not match config max_area={expected_max_area}"
+                )
+        idx_a_list.append(ia)
+        idx_b_list.append(ib)
+
+    # Pixel-exact verification of B2 (direct union) or B3 (denoised union) against raw corpus and manifest
+    wa = corpus.wafers[idx_a_list]
+    wb = corpus.wafers[idx_b_list]
+    valid = (wa != 0) & (wb != 0)
+    if not np.array_equal(syn_wafers != 0, valid):
+        raise ValueError("Synthetic pool valid wafer masks do not match source intersection masks in raw corpus")
+
+    for i, r in enumerate(pairs):
+        if "mask_hash" in r and hash_wafer((syn_wafers[i] != 0).astype(np.uint8)) != r["mask_hash"]:
+            raise ValueError(f"Synthetic wafer mask_hash mismatch at pair '{r['pair_id']}'")
+
+    expected_b2 = np.where(valid, 1, 0).astype(np.uint8)
+    expected_b2[valid & ((wa == 2) | (wb == 2))] = 2
+
+    if augmentation == "union_direct":
+        if not np.array_equal(syn_wafers, expected_b2):
+            raise ValueError(
+                "B2 synthetic wafers in .npz do not match direct union recomputed from raw corpus and pairs manifest"
+            )
+        if all("b2_fails" in r for r in pairs):
+            exp_fails = np.array([int(r["b2_fails"]) for r in pairs], dtype=np.int64)
+            got_fails = (syn_wafers == 2).sum(axis=(1, 2))
+            if not np.array_equal(got_fails, exp_fails):
+                raise ValueError("B2 failed-die counts do not match b2_fails recorded in pairs manifest")
+    else:
+        if not np.all((syn_wafers == 2) <= (expected_b2 == 2)):
+            raise ValueError("B3 denoised wafers contain failed dies not present in direct union")
+        if all("b3_fails" in r for r in pairs):
+            exp_fails = np.array([int(r["b3_fails"]) for r in pairs], dtype=np.int64)
+            got_fails = (syn_wafers == 2).sum(axis=(1, 2))
+            if not np.array_equal(got_fails, exp_fails):
+                raise ValueError("B3 failed-die counts do not match b3_fails recorded in pairs manifest")
+        if all("deleted_pixels" in r for r in pairs):
+            exp_del = np.array([int(r["deleted_pixels"]) for r in pairs], dtype=np.int64)
+            got_del = ((expected_b2 == 2) & (syn_wafers == 1)).sum(axis=(1, 2))
+            if not np.array_equal(got_del, exp_del):
+                raise ValueError("B3 deleted pixel counts do not match deleted_pixels recorded in pairs manifest")
+        for i, r in enumerate(pairs):
+            max_a = int(r.get("max_area", expected_max_area or 1))
+            fa = clean_mask(wa[i] == 2, str(r["class_a"]), max_area=max_a)
+            fb = clean_mask(wb[i] == 2, str(r["class_b"]), max_area=max_a)
+            exp_b3_i = np.where(valid[i], 1, 0).astype(np.uint8)
+            exp_b3_i[valid[i] & (fa | fb)] = 2
+            if not np.array_equal(syn_wafers[i], exp_b3_i):
+                raise ValueError(
+                    f"B3 denoised wafer at '{r['pair_id']}' does not match denoised union recomputed from raw corpus"
+                )
+
+    pairs_fp = compute_pairs_fingerprint(pairs)
+    syn_fp = compute_synthetic_pool_fingerprint(syn_wafers, syn_y, syn_ids)
+
+    # Check optional embedded provenance metadata when present in newly saved .npz files
+    if npz_meta:
+        expected_variant = "B2" if augmentation == "union_direct" else "B3"
+        if npz_meta.get("variant") and str(npz_meta["variant"]) != expected_variant:
+            raise ValueError(
+                f"Synthetic .npz variant mismatch: file says '{npz_meta['variant']}', "
+                f"expected '{expected_variant}' for augmentation='{augmentation}'"
+            )
+        if npz_meta.get("dataset_fingerprint") and str(npz_meta["dataset_fingerprint"]) != corpus.dataset_fingerprint:
+            raise ValueError(
+                f"Synthetic .npz dataset_fingerprint ({npz_meta['dataset_fingerprint']}) "
+                f"does not match corpus ({corpus.dataset_fingerprint})"
+            )
+        if npz_meta.get("split_fingerprint") and str(npz_meta["split_fingerprint"]) != split_data.get("split_fingerprint"):
+            raise ValueError(
+                f"Synthetic .npz split_fingerprint ({npz_meta['split_fingerprint']}) "
+                f"does not match split ({split_data.get('split_fingerprint')})"
+            )
+        if npz_meta.get("pairs_fingerprint") and str(npz_meta["pairs_fingerprint"]) != pairs_fp:
+            raise ValueError(
+                f"Synthetic .npz pairs_fingerprint ({npz_meta['pairs_fingerprint']}) "
+                f"does not match manifest ({pairs_fp})"
+            )
+
+    return {
+        "pairs_fingerprint": pairs_fp,
+        "synthetic_fingerprint": syn_fp,
+        "num_pairs": len(pairs),
+    }
+
+
+def save_synthetic_artifacts(
+    result: dict[str, Any],
+    out_dir: Path | None = None,
+    dataset_fingerprint: str | None = None,
+    split_fingerprint: str | None = None,
+    mirror_to_repo: bool | None = None,
+) -> dict[str, Path]:
     """Save `pairs.jsonl`, `qa_summary.json`, `B2.npz`, and `B3.npz` to Drive (and manifest to repo)."""
     drive_syn = (out_dir or (get_drive_root(create=True) / "synthetic"))
     drive_syn.mkdir(parents=True, exist_ok=True)
+    should_mirror = (out_dir is None) if mirror_to_repo is None else mirror_to_repo
     repo_syn = REPO_ROOT / "synthetic"
-    repo_syn.mkdir(parents=True, exist_ok=True)
+
+    pairs_fp = compute_pairs_fingerprint(result["pairs"])
+    qa_doc = dict(result["qa_summary"])
+    qa_doc["pairs_fingerprint"] = pairs_fp
+    if dataset_fingerprint:
+        qa_doc["dataset_fingerprint"] = dataset_fingerprint
+    if split_fingerprint:
+        qa_doc["split_fingerprint"] = split_fingerprint
 
     jsonl_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in result["pairs"]) + "\n"
-    qa_text = json.dumps(result["qa_summary"], indent=2, ensure_ascii=False)
+    qa_text = json.dumps(qa_doc, indent=2, ensure_ascii=False)
 
     pairs_drive = drive_syn / "pairs.jsonl"
     qa_drive = drive_syn / "qa_summary.json"
-    pairs_drive.write_text(jsonl_text, encoding="utf-8")
-    qa_drive.write_text(qa_text, encoding="utf-8")
+    atomic_write_text(pairs_drive, jsonl_text)
+    atomic_write_text(qa_drive, qa_text)
 
-    if drive_syn.resolve() != repo_syn.resolve():
-        (repo_syn / "pairs.jsonl").write_text(jsonl_text, encoding="utf-8")
-        (repo_syn / "qa_summary.json").write_text(qa_text, encoding="utf-8")
+    if should_mirror and drive_syn.resolve() != repo_syn.resolve():
+        repo_syn.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(repo_syn / "pairs.jsonl", jsonl_text)
+        atomic_write_text(repo_syn / "qa_summary.json", qa_text)
 
     pair_ids_arr = np.array(result["pair_ids"])
-    for name, arr in (("B2.npz", result["b2_wafers"]), ("B3.npz", result["b3_wafers"])):
+    for variant, name, arr in (("B2", "B2.npz", result["b2_wafers"]), ("B3", "B3.npz", result["b3_wafers"])):
         dst = drive_syn / name
         tmp = drive_syn / f".tmp_{name}"
-        np.savez_compressed(tmp, wafers=arr, y=result["y"], pair_ids=pair_ids_arr)
+        extra: dict[str, Any] = {
+            "variant": np.array(variant),
+            "pairs_fingerprint": np.array(pairs_fp),
+        }
+        if dataset_fingerprint:
+            extra["dataset_fingerprint"] = np.array(dataset_fingerprint)
+        if split_fingerprint:
+            extra["split_fingerprint"] = np.array(split_fingerprint)
+        np.savez_compressed(tmp, wafers=arr, y=result["y"], pair_ids=pair_ids_arr, **extra)
         actual_tmp = tmp if tmp.exists() else Path(str(tmp) + ".npz")
         atomic_copy(actual_tmp, dst)
         actual_tmp.unlink(missing_ok=True)
@@ -411,6 +673,7 @@ def main() -> None:
     corpus = load_data(args.data)
     split_path = REPO_ROOT / args.split if not Path(args.split).is_absolute() else Path(args.split)
     comp_gen = json.loads(split_path.read_text(encoding="utf-8"))
+    verify_split_integrity(corpus, comp_gen, split_file=split_path)
 
     res = build_pairs(
         corpus,
@@ -420,7 +683,11 @@ def main() -> None:
         allow_iou_fallback=not args.no_iou_fallback,
         seed=args.seed,
     )
-    paths = save_synthetic_artifacts(res)
+    paths = save_synthetic_artifacts(
+        res,
+        dataset_fingerprint=corpus.dataset_fingerprint,
+        split_fingerprint=comp_gen["split_fingerprint"],
+    )
     print("Saved paired synthetic pools:", {k: str(v) for k, v in paths.items()})
     print("QA Summary:", json.dumps(res["qa_summary"], indent=2, ensure_ascii=False))
 

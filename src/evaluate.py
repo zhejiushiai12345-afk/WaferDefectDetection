@@ -24,11 +24,25 @@ import torch
 from sklearn.metrics import average_precision_score, precision_recall_fscore_support
 
 from src import LABEL_ORDER, NUM_CLASSES
-from src.dataset import WaferCorpus, WaferDataset, load_data
+from src.augment import compute_pairs_fingerprint, load_pairs_manifest
+from src.dataset import WaferCorpus, WaferDataset, load_data, verify_split_integrity
 from src.model import build_model
-from src.paths import REPO_ROOT, atomic_copy, resolve_data_path
+from src.paths import (
+    REPO_ROOT,
+    atomic_write_text,
+    get_drive_root,
+    resolve_data_path,
+    resolve_registry_path,
+)
 
 DECODE_MODES = ("raw", "val_threshold", "val_threshold+constraint")
+TEST_EVAL_LOCKED_STATUSES = frozenset({"locked_for_test", "locked", "frozen"})
+
+
+class TestSplitSealedError(RuntimeError):
+    """Raised when `--split test` is invoked before D6 formal run lock in frozen_registry.json."""
+
+    __test__ = False
 
 
 def sigmoid(logits: np.ndarray) -> np.ndarray:
@@ -326,60 +340,190 @@ def infer_split_logits(
     return np.concatenate(all_logits, axis=0), np.concatenate(all_y, axis=0), all_ids
 
 
-def evaluate_checkpoint(
-    checkpoint_path: str | Path,
-    split_name: str = "val",
-    corpus: WaferCorpus | None = None,
-    batch_size: int = 256,
-    device: str | None = None,
-    save_outputs: bool = True,
+def assert_test_eval_allowed(
+    ckpt_file: Path,
+    ckpt: dict[str, Any],
+    registry_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Evaluate a saved `best.pth` checkpoint across all 3 mandatory decode modes (SPEC v2.2 §5.2)."""
-    ckpt_file = resolve_data_path(checkpoint_path)
-    run_dir = ckpt_file.parent
-    ckpt = torch.load(ckpt_file, map_location="cpu", weights_only=False)
-
-    arch = ckpt["arch"]
-    exp_id = ckpt["experiment_id"]
-    cfg = ckpt.get("config", {})
-    split_rel = cfg.get("split_path", "splits/standard.json")
-    split_file = REPO_ROOT / split_rel if not Path(split_rel).is_absolute() else Path(split_rel)
-    split_data = json.loads(split_file.read_text(encoding="utf-8"))
-
-    if corpus is None:
-        corpus = load_data(cfg.get("data_path", "data/raw.npz"))
-
-    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    model = build_model(arch).to(dev)
-    model.load_state_dict(ckpt["state_dict"], strict=True)
-    model.eval()
-
-    # Load or fit validation thresholds strictly on validation split
-    thr_file = run_dir / "thresholds.json"
-    if thr_file.exists():
-        thr_info = json.loads(thr_file.read_text(encoding="utf-8"))
-    else:
-        val_ds = WaferDataset.from_split(corpus, split_data["val_ids"])
-        val_logits, val_y, _ = infer_split_logits(model, val_ds, batch_size=batch_size, device=dev)
-        thr_info = fit_val_thresholds(
-            val_y,
-            val_logits,
-            pos_weight=ckpt.get("pos_weight"),
-            loss_name=cfg.get("loss", "weighted_bce"),
+    """Ensure `--split test` only runs after D6 formal run list is locked and includes this checkpoint."""
+    reg_path = resolve_registry_path(registry_path)
+    if not reg_path.exists():
+        raise TestSplitSealedError(
+            f"Test split evaluation is sealed: locked registry not found at '{reg_path}'."
         )
-        thr_info["checkpoint_path"] = str(ckpt_file)
-        if save_outputs:
-            thr_file.write_text(json.dumps(thr_info, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    thresholds = thr_info["thresholds"]
-    id_key = f"{split_name}_ids"
-    if id_key not in split_data:
-        raise ValueError(f"Split '{split_name}' not found in {split_file}")
+    try:
+        registry = json.loads(reg_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise TestSplitSealedError(
+            f"Test split evaluation is sealed: failed to read registry '{reg_path}': {exc}"
+        ) from exc
 
-    eval_ds = WaferDataset.from_split(corpus, split_data[id_key])
-    logits, y_true, sample_ids = infer_split_logits(model, eval_ds, batch_size=batch_size, device=dev)
+    status = str(registry.get("status", "")).strip().lower()
+    if status not in TEST_EVAL_LOCKED_STATUSES:
+        raise TestSplitSealedError(
+            f"Test split evaluation is sealed while registry status is '{status or 'missing'}' ({reg_path}). "
+            "Lock the formal run manifest with status 'locked_for_test' or 'frozen' at D6 before evaluating test."
+        )
+
+    models = registry.get("models", {})
+    exp_id = str(ckpt.get("experiment_id", "")).strip()
+    if not isinstance(models, dict) or exp_id not in models:
+        raise TestSplitSealedError(
+            f"Test split evaluation is sealed: experiment '{exp_id}' is not registered in '{reg_path}'."
+        )
+
+    runs = models[exp_id].get("runs", {})
+    if not isinstance(runs, dict) or not runs:
+        raise TestSplitSealedError(
+            f"Test split evaluation is sealed: experiment '{exp_id}' has no locked runs in '{reg_path}'."
+        )
+
+    ckpt_resolved = ckpt_file.resolve()
+    ckpt_run_dir = ckpt_resolved.parent
+    ckpt_seed = str(ckpt["seed"]) if ckpt.get("seed") is not None else None
+    ckpt_run_id = str(ckpt["run_id"]) if ckpt.get("run_id") else None
+
+    if ckpt_resolved.name != "best.pth":
+        raise TestSplitSealedError(
+            f"Test split evaluation only permits locked 'best.pth' checkpoints, got '{ckpt_file.name}'."
+        )
+
+    drive_root = get_drive_root(create=False)
+    for reg_seed, rel_run in runs.items():
+        if ckpt_seed is not None and str(reg_seed) != ckpt_seed:
+            continue
+        rel_p = Path(rel_run)
+        if ckpt_run_id and rel_p.name != ckpt_run_id:
+            continue
+        candidates = (
+            resolve_data_path(Path("results") / rel_p),
+            drive_root / "results" / rel_p,
+            REPO_ROOT / "results" / rel_p,
+            reg_path.parent / rel_p,
+        )
+        for cand in candidates:
+            try:
+                if cand.resolve() == ckpt_run_dir:
+                    return registry
+            except OSError:
+                continue
+
+    raise TestSplitSealedError(
+        f"Test split evaluation is sealed: checkpoint '{ckpt_file}' does not match any locked run "
+        f"for experiment '{exp_id}' (seed={ckpt_seed}) in '{reg_path}'."
+    )
+
+
+def resolve_checkpoint_thresholds(
+    payload: dict[str, Any],
+    ckpt_path: Path | None = None,
+    expected_dataset_fp: str | None = None,
+    expected_split_fp: str | None = None,
+) -> np.ndarray:
+    """Authoritative threshold loader shared by `evaluate.py` and `predict.py`.
+
+    - Always uses the frozen validation thresholds stored inside the checkpoint (`payload['thresholds']`).
+    - Never silently refits thresholds during evaluation or inference.
+    - If a sibling `thresholds.json` exists next to `ckpt_path`, verifies exact agreement on thresholds,
+      `best_step`, and provenance fingerprints; any discrepancy raises `ValueError` reporting run & diffs.
+    """
+    exp_id = str(payload.get("experiment_id", "unknown"))
+    run_id = payload.get("run_id")
+    run_desc = (
+        f"experiment={exp_id}, run_id={run_id}, path={ckpt_path}"
+        if ckpt_path is not None
+        else f"experiment={exp_id}, run_id={run_id}"
+    )
+
+    ckpt_thr_raw = payload.get("thresholds")
+    if ckpt_thr_raw is None:
+        raise ValueError(
+            f"Checkpoint lacks frozen validation thresholds (`thresholds` field) for {run_desc}; "
+            "refusing to fall back to sidecar JSON or refit thresholds on the fly."
+        )
+
+    thr_arr = np.asarray(ckpt_thr_raw, dtype=np.float32)
+    if (
+        thr_arr.shape != (NUM_CLASSES,)
+        or not np.all(np.isfinite(thr_arr))
+        or np.any((thr_arr <= 0.0) | (thr_arr >= 1.0))
+    ):
+        raise ValueError(f"Invalid frozen validation thresholds in checkpoint ({run_desc}): {ckpt_thr_raw}")
+
+    if ckpt_path is not None:
+        thr_file = ckpt_path.parent / "thresholds.json"
+        if thr_file.exists():
+            try:
+                thr_info = json.loads(thr_file.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise ValueError(
+                    f"Corrupted sibling thresholds.json at '{thr_file}' ({run_desc}): {exc}"
+                ) from exc
+
+            json_thr_raw = thr_info.get("thresholds")
+            if json_thr_raw is None:
+                raise ValueError(
+                    f"Sibling thresholds.json at '{thr_file}' ({run_desc}) is missing 'thresholds' field."
+                )
+            json_thr = np.asarray(json_thr_raw, dtype=np.float32)
+            if json_thr.shape != (NUM_CLASSES,) or not np.all(np.isfinite(json_thr)):
+                raise ValueError(
+                    f"Sibling thresholds.json at '{thr_file}' ({run_desc}) has invalid thresholds: {json_thr_raw}"
+                )
+
+            diffs = [
+                f"{LABEL_ORDER[j]}: ckpt={float(thr_arr[j]):.6f} vs thresholds.json={float(json_thr[j]):.6f}"
+                for j in range(NUM_CLASSES)
+                if abs(float(thr_arr[j]) - float(json_thr[j])) > 1e-6
+            ]
+            if diffs:
+                raise ValueError(
+                    f"Threshold mismatch between checkpoint and sibling thresholds.json "
+                    f"(run_dir='{ckpt_path.parent}', {run_desc}): " + "; ".join(diffs)
+                )
+
+            if (
+                thr_info.get("best_step") is not None
+                and payload.get("best_step") is not None
+                and int(thr_info["best_step"]) != int(payload["best_step"])
+            ):
+                raise ValueError(
+                    f"best_step mismatch between checkpoint ({payload['best_step']}) and sibling "
+                    f"thresholds.json ({thr_info['best_step']}) in run_dir='{ckpt_path.parent}' ({run_desc})"
+                )
+
+            ds_fp = expected_dataset_fp or payload.get("dataset_fingerprint")
+            if ds_fp and thr_info.get("dataset_fingerprint") and str(thr_info["dataset_fingerprint"]) != str(ds_fp):
+                raise ValueError(
+                    f"dataset_fingerprint mismatch in sibling thresholds.json ({thr_info['dataset_fingerprint']}) "
+                    f"vs expected ({ds_fp}) in run_dir='{ckpt_path.parent}'"
+                )
+
+            sp_fp = expected_split_fp or payload.get("split_fingerprint")
+            if sp_fp and thr_info.get("split_fingerprint") and str(thr_info["split_fingerprint"]) != str(sp_fp):
+                raise ValueError(
+                    f"split_fingerprint mismatch in sibling thresholds.json ({thr_info['split_fingerprint']}) "
+                    f"vs expected ({sp_fp}) in run_dir='{ckpt_path.parent}'"
+                )
+
+    return thr_arr
+
+
+def evaluate_from_logits(
+    logits: np.ndarray,
+    y_true: np.ndarray,
+    sample_ids: list[str],
+    thresholds: list[float] | np.ndarray,
+    exp_id: str,
+    split_name: str = "val",
+    run_dir: Path | None = None,
+    save_outputs: bool = True,
+    require_valid: bool = True,
+) -> dict[str, Any]:
+    """Compute metrics across all 3 decode modes and atomically persist CSV artifacts from precomputed logits."""
     probs = sigmoid(logits)
-    macro_ap, valid_ap_classes = compute_macro_ap(y_true, logits, require_valid=False)
+    macro_ap, valid_ap_classes = compute_macro_ap(y_true, logits, require_valid=require_valid)
 
     metrics_rows: list[dict[str, Any]] = []
     per_class_rows: list[dict[str, Any]] = []
@@ -402,6 +546,7 @@ def evaluate_checkpoint(
                     "emr": g_vals["emr"],
                     "macro_f1": g_vals["macro_f1"],
                     "macro_ap": macro_ap if g_name == "overall" else None,
+                    "valid_ap_classes": valid_ap_classes if g_name == "overall" else None,
                 }
             )
         for pc in m["per_class"]:
@@ -414,15 +559,14 @@ def evaluate_checkpoint(
                 }
             )
 
-    if save_outputs:
+    if save_outputs and run_dir is not None:
         suffix = "" if split_name == "test" else f"_{split_name}"
-        # Append or write split-specific CSVs plus unified metrics.csv / per_class.csv
         df_m = pd.DataFrame(metrics_rows)
         df_pc = pd.DataFrame(per_class_rows)
-        df_m.to_csv(run_dir / f"metrics_{split_name}.csv", index=False)
-        df_pc.to_csv(run_dir / f"per_class_{split_name}.csv", index=False)
+        atomic_write_text(run_dir / f"metrics_{split_name}.csv", df_m.to_csv(index=False))
+        atomic_write_text(run_dir / f"per_class_{split_name}.csv", df_pc.to_csv(index=False))
 
-        # Keep combined metrics.csv & per_class.csv updated across val/test
+        # Keep combined metrics.csv & per_class.csv atomically updated across val/test
         for base_name, new_df in (("metrics.csv", df_m), ("per_class.csv", df_pc)):
             combined_path = run_dir / base_name
             if combined_path.exists():
@@ -431,7 +575,7 @@ def evaluate_checkpoint(
                 merged_df = pd.concat([old_df, new_df], ignore_index=True)
             else:
                 merged_df = new_df
-            merged_df.to_csv(combined_path, index=False)
+            atomic_write_text(combined_path, merged_df.to_csv(index=False))
 
         pred_records: list[dict[str, Any]] = []
         for i, sid in enumerate(sample_ids):
@@ -445,17 +589,109 @@ def evaluate_checkpoint(
             for mode in DECODE_MODES:
                 row[f"pred_{mode}"] = json.dumps([int(v) for v in decoded_by_mode[mode][i].tolist()])
             pred_records.append(row)
-        pd.DataFrame(pred_records).to_csv(run_dir / f"predictions{suffix}.csv", index=False)
+        atomic_write_text(run_dir / f"predictions{suffix}.csv", pd.DataFrame(pred_records).to_csv(index=False))
 
     return {
         "experiment_id": exp_id,
         "split": split_name,
         "macro_ap": macro_ap,
         "valid_ap_classes": valid_ap_classes,
-        "thresholds": thresholds,
+        "thresholds": [float(t) for t in thresholds],
         "modes": summary_by_mode,
-        "run_dir": str(run_dir),
+        "run_dir": str(run_dir) if run_dir is not None else None,
     }
+
+
+def evaluate_checkpoint(
+    checkpoint_path: str | Path,
+    split_name: str = "val",
+    corpus: WaferCorpus | None = None,
+    batch_size: int = 256,
+    device: str | None = None,
+    save_outputs: bool = True,
+    registry_path: str | Path | None = None,
+    require_valid: bool = True,
+) -> dict[str, Any]:
+    """Evaluate a saved `best.pth` checkpoint across all 3 mandatory decode modes (SPEC v2.2 §5.2)."""
+    ckpt_file = resolve_data_path(checkpoint_path)
+    run_dir = ckpt_file.parent
+    ckpt = torch.load(ckpt_file, map_location="cpu", weights_only=False)
+
+    if split_name == "test":
+        assert_test_eval_allowed(ckpt_file, ckpt, registry_path=registry_path)
+
+    arch = ckpt["arch"]
+    exp_id = ckpt["experiment_id"]
+    cfg = ckpt.get("config", {})
+    split_rel = cfg.get("split_path", "splits/standard.json")
+    split_file = REPO_ROOT / split_rel if not Path(split_rel).is_absolute() else Path(split_rel)
+    split_data = json.loads(split_file.read_text(encoding="utf-8"))
+
+    if corpus is None:
+        corpus = load_data(cfg.get("data_path", "data/raw.npz"))
+
+    verified_fp = verify_split_integrity(
+        corpus,
+        split_data,
+        split_file=split_file,
+        experiment_id=exp_id,
+        augmentation=cfg.get("augmentation"),
+    )
+
+    # Strictly match checkpoint's provenance fingerprints against current dataset & split
+    ckpt_ds_fp = ckpt.get("dataset_fingerprint")
+    ckpt_split_fp = ckpt.get("split_fingerprint")
+    if not ckpt_ds_fp or not ckpt_split_fp:
+        raise ValueError(
+            f"Checkpoint '{ckpt_file}' lacks required dataset_fingerprint / split_fingerprint provenance."
+        )
+    if str(ckpt_ds_fp) != verified_fp["dataset_fingerprint"]:
+        raise ValueError(
+            f"Dataset fingerprint mismatch: checkpoint={ckpt_ds_fp} vs current corpus={verified_fp['dataset_fingerprint']}"
+        )
+    if str(ckpt_split_fp) != verified_fp["split_fingerprint"]:
+        raise ValueError(
+            f"Split fingerprint mismatch: checkpoint={ckpt_split_fp} vs current split={verified_fp['split_fingerprint']}"
+        )
+
+    ckpt_pairs_fp = ckpt.get("pairs_fingerprint")
+    if ckpt_pairs_fp and cfg.get("pairs_path"):
+        cur_pairs_fp = compute_pairs_fingerprint(load_pairs_manifest(cfg["pairs_path"]))
+        if cur_pairs_fp != str(ckpt_pairs_fp):
+            raise ValueError(
+                f"Synthetic pairs manifest fingerprint mismatch: checkpoint={ckpt_pairs_fp} vs current={cur_pairs_fp}"
+            )
+
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    model = build_model(arch).to(dev)
+    model.load_state_dict(ckpt["state_dict"], strict=True)
+    model.eval()
+
+    # Authoritative frozen thresholds from checkpoint (verified against sibling thresholds.json if present;
+    # never silently refit thresholds during formal evaluation)
+    thresholds = resolve_checkpoint_thresholds(
+        ckpt,
+        ckpt_path=ckpt_file,
+        expected_dataset_fp=verified_fp["dataset_fingerprint"],
+        expected_split_fp=verified_fp["split_fingerprint"],
+    )
+    id_key = f"{split_name}_ids"
+    if id_key not in split_data:
+        raise ValueError(f"Split '{split_name}' not found in {split_file}")
+
+    eval_ds = WaferDataset.from_split(corpus, split_data[id_key])
+    logits, y_true, sample_ids = infer_split_logits(model, eval_ds, batch_size=batch_size, device=dev)
+    return evaluate_from_logits(
+        logits=logits,
+        y_true=y_true,
+        sample_ids=sample_ids,
+        thresholds=thresholds,
+        exp_id=exp_id,
+        split_name=split_name,
+        run_dir=run_dir,
+        save_outputs=save_outputs,
+        require_valid=require_valid,
+    )
 
 
 def main() -> None:
@@ -463,14 +699,21 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=str, required=True, help="Path to best.pth")
     parser.add_argument("--split", type=str, default="val", choices=["val", "test"])
     parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--registry", type=str, default=None, help="Optional path to locked frozen_registry.json")
     args = parser.parse_args()
 
-    res = evaluate_checkpoint(args.checkpoint, split_name=args.split, batch_size=args.batch_size)
+    res = evaluate_checkpoint(
+        args.checkpoint,
+        split_name=args.split,
+        batch_size=args.batch_size,
+        registry_path=args.registry,
+    )
     raw_m = res["modes"]["raw"]
     thr_m = res["modes"]["val_threshold"]
     con_m = res["modes"]["val_threshold+constraint"]
     print(
-        f"[{res['experiment_id']} | {args.split}] Macro-AP={res['macro_ap']:.4f} | "
+        f"[{res['experiment_id']} | {args.split}] Macro-AP={res['macro_ap']:.4f} "
+        f"(valid_cls={res['valid_ap_classes']}/{NUM_CLASSES}) | "
         f"EMR raw={raw_m['emr']:.4f}, thr={thr_m['emr']:.4f}, thr+con={con_m['emr']:.4f} | "
         f"Macro-F1 raw={raw_m['macro_f1']:.4f}"
     )

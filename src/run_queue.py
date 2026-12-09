@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-from src.paths import REPO_ROOT
+from src.paths import REPO_ROOT, atomic_write_text
 from src.train import get_git_commit, train
 
 
@@ -41,7 +41,7 @@ def run_queue(queue_file: Path, only_ids: set[str] | None = None) -> list[dict]:
         entry["actual_commit"] = cur_commit
         entry["checkpoint"] = str(res["checkpoint"])
         entry["best_val_macro_ap"] = res["metadata"]["best_val_macro_ap"]
-        queue_file.write_text(json.dumps(queue_doc, indent=2, ensure_ascii=False), encoding="utf-8")
+        atomic_write_text(queue_file, json.dumps(queue_doc, indent=2, ensure_ascii=False))
         completed.append(res["metadata"])
 
     return completed

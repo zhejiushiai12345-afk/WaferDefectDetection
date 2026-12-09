@@ -8,6 +8,7 @@ import datetime as dt
 import json
 import math
 import random
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -17,12 +18,28 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from src import INPUT_SHAPE, LABEL_ORDER
-from src.dataset import WaferDataset, load_data
-from src.evaluate import compute_macro_ap, compute_metrics, decode_predictions, evaluate_checkpoint, fit_val_thresholds, infer_split_logits
+from src import INPUT_SHAPE, LABEL_ORDER, NUM_CLASSES
+from src.augment import verify_synthetic_pool
+from src.dataset import WaferDataset, load_data, verify_split_integrity
+from src.evaluate import (
+    compute_macro_ap,
+    compute_metrics,
+    decode_predictions,
+    evaluate_from_logits,
+    fit_val_thresholds,
+    infer_split_logits,
+)
 from src.losses import build_loss, compute_pos_weight
 from src.model import build_model
-from src.paths import REPO_ROOT, atomic_copy, get_drive_root, is_colab, resolve_data_path, stage_to_colab_cache
+from src.paths import (
+    REPO_ROOT,
+    atomic_copy,
+    atomic_write_text,
+    get_drive_root,
+    is_colab,
+    resolve_data_path,
+    stage_to_colab_cache,
+)
 
 
 def seed_everything(seed: int) -> None:
@@ -47,22 +64,67 @@ def get_git_commit() -> str:
         return "unknown"
 
 
+SNAPSHOT_FILES: tuple[str, ...] = (
+    "best.pth",
+    "thresholds.json",
+    "metrics_val.csv",
+    "per_class_val.csv",
+    "metrics.csv",
+    "per_class.csv",
+    "predictions_val.csv",
+    "metadata.json",
+)
+
+
+def _promote_snapshot_to_run_dir(
+    run_dir: Path,
+    snap_dir: Path,
+    files: tuple[str, ...] | list[str] = SNAPSHOT_FILES,
+) -> None:
+    """Atomically mirror all files from a committed step snapshot into top-level `run_dir`."""
+    for fname in files:
+        src = snap_dir / fname
+        if not src.exists():
+            raise FileNotFoundError(f"Snapshot '{snap_dir}' is incomplete: missing '{fname}'")
+    for fname in files:
+        atomic_copy(snap_dir / fname, run_dir / fname)
+
+
+def recover_best_snapshot(run_dir: str | Path) -> dict[str, Any]:
+    """Restore top-level `run_dir` artifacts from the last atomically committed `latest_best.json` snapshot."""
+    rdir = Path(run_dir)
+    idx_path = rdir / "latest_best.json"
+    if not idx_path.exists():
+        raise FileNotFoundError(f"No committed best-step snapshot index found at '{idx_path}'")
+    index_doc = json.loads(idx_path.read_text(encoding="utf-8"))
+    snap_rel = str(index_doc["snapshot_rel"])
+    snap_dir = rdir / snap_rel
+    files = list(index_doc.get("files", SNAPSHOT_FILES))
+    _promote_snapshot_to_run_dir(rdir, snap_dir, files)
+    return index_doc
+
+
 def _mixup_batch(
-    x: torch.Tensor, y: torch.Tensor, wafers_raw: np.ndarray, rng: np.random.Generator, alpha: float = 0.4
+    x: torch.Tensor, y: torch.Tensor, rng: np.random.Generator, alpha: float = 0.4
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Optional P1 low-order Mixup constrained to compatible masks and <=2 active labels (SPEC v2.2 §6)."""
+    """Optional P1 low-order Mixup constrained to compatible masks and <=2 active labels (SPEC v2.2 §6).
+
+    Valid wafer regions are derived directly from the current batch's One-Hot background channel (`x[:, 0] < 0.5`)
+    so shuffled DataLoader batches always compare the exact samples being mixed.
+    """
     bsz = x.size(0)
     if bsz < 2:
         return x, y
     x_out = x.clone()
     y_out = y.clone()
+    valid_masks = x[:, 0] < 0.5
     perm = rng.permutation(bsz)
     for i in range(bsz):
         j = int(perm[i])
         if i == j:
             continue
         # Enforce identical valid mask & legal low-order support <= 2 without NF/R co-occurrence
-        if not np.array_equal(wafers_raw[i] != 0, wafers_raw[j] != 0):
+        if not torch.equal(valid_masks[i], valid_masks[j]):
             continue
         union_y = ((y[i] >= 0.5) | (y[j] >= 0.5)).float()
         support = int(union_y.sum().item())
@@ -117,6 +179,15 @@ def train(
     split_rel = cfg["split_path"]
     split_file = REPO_ROOT / split_rel if not Path(split_rel).is_absolute() else Path(split_rel)
     split_data = json.loads(split_file.read_text(encoding="utf-8"))
+    verified_fp = verify_split_integrity(
+        corpus,
+        split_data,
+        split_file=split_file,
+        experiment_id=exp_id,
+        augmentation=augmentation,
+    )
+    dataset_fp = verified_fp["dataset_fingerprint"]
+    split_fp = verified_fp["split_fingerprint"]
 
     raw_train_ids = split_data["train_ids"]
     val_ids = split_data["val_ids"]
@@ -127,10 +198,15 @@ def train(
     # SPEC §3.3: Class weights are computed STRICTLY from raw training split (never synthetic)
     pos_weight = compute_pos_weight(raw_y, cap=weight_cap)
 
+    pairs_fp: str | None = None
+    synthetic_fp: str | None = None
     if augmentation in ("union_direct", "union_denoised"):
         syn_rel = cfg.get("synthetic_path")
         if not syn_rel:
             raise ValueError(f"Augmentation '{augmentation}' requires 'synthetic_path' in config")
+        pairs_rel = cfg.get("pairs_path")
+        if not pairs_rel:
+            raise ValueError(f"Augmentation '{augmentation}' requires 'pairs_path' in config for manifest verification")
         syn_file = resolve_data_path(syn_rel)
         if not syn_file.exists():
             raise FileNotFoundError(f"Synthetic pool not found at {syn_file}. Run `python -m src.augment` first.")
@@ -138,6 +214,24 @@ def train(
             syn_wafers = sz["wafers"].astype(np.uint8)
             syn_y = sz["y"].astype(np.float32)
             syn_ids = [str(s) for s in sz["pair_ids"].tolist()]
+            npz_meta = {
+                k: str(sz[k].item())
+                for k in ("variant", "dataset_fingerprint", "split_fingerprint", "pairs_fingerprint")
+                if k in sz
+            }
+        syn_check = verify_synthetic_pool(
+            corpus=corpus,
+            split_data=split_data,
+            syn_wafers=syn_wafers,
+            syn_y=syn_y,
+            syn_ids=syn_ids,
+            pairs_path=pairs_rel,
+            augmentation=augmentation,
+            expected_max_area=int(cfg.get("max_area", 0)) or None,
+            npz_meta=npz_meta,
+        )
+        pairs_fp = syn_check["pairs_fingerprint"]
+        synthetic_fp = syn_check["synthetic_fingerprint"]
         pool_wafers = np.concatenate([raw_wafers, syn_wafers], axis=0)
         pool_y = np.concatenate([raw_y, syn_y], axis=0)
         pool_ids = list(raw_train_ids) + syn_ids
@@ -149,8 +243,18 @@ def train(
     n_epoch_draw = len(raw_train_ids)  # SPEC §3.3: B1/B2/B3 draw identical sample count per epoch
     val_ds = WaferDataset.from_split(corpus, val_ids)
 
+    # SPEC §5.1: Block training upfront if validation split has zero classes with both positive and negative examples
+    val_y_bin = (val_ds.y >= 0.5).astype(np.int32)
+    val_n = len(val_y_bin)
+    val_valid_class_cnt = sum(1 for j in range(NUM_CLASSES) if 0 < int(val_y_bin[:, j].sum()) < val_n)
+    if val_valid_class_cnt == 0:
+        raise ValueError(
+            "Split block: validation set has zero valid classes with both positive and negative examples for Macro-AP"
+        )
+
     ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     run_id = run_id_override or f"run_{ts}"
+    git_commit = get_git_commit()
     drive_root = get_drive_root(create=True)
     out_rel = Path(cfg.get("output_dir", "results")) / exp_id / f"seed{seed}" / run_id
     run_dir = drive_root / out_rel
@@ -165,10 +269,11 @@ def train(
     criterion = build_loss(loss_name, pos_weight=pos_weight, config=cfg).to(dev)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
-    (run_dir / "config.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_text(run_dir / "config.json", json.dumps(cfg, indent=2, ensure_ascii=False))
 
     best_macro_ap = -1.0
     best_step = 0
+    best_valid_cls = 0
     best_state_dict: dict[str, torch.Tensor] | None = None
     best_val_logits: np.ndarray | None = None
     best_val_y: np.ndarray | None = None
@@ -178,31 +283,147 @@ def train(
     global_step = 0
     epoch_idx = 0
 
-    def _save_best_checkpoint(cur_step: int, cur_ap: float, v_logits: np.ndarray, v_y: np.ndarray) -> None:
+    def _build_metadata(
+        status: str,
+        cur_step: int,
+        b_step: int,
+        b_ap: float,
+        b_valid_cls: int,
+        snapshot_rel: str | None = None,
+    ) -> dict[str, Any]:
+        elapsed_now = time.perf_counter() - t0
+        cur_peak_vram = (
+            round(torch.cuda.max_memory_allocated(dev) / (1024 ** 2), 2) if dev.type == "cuda" else 0.0
+        )
+        return {
+            "experiment_id": exp_id,
+            "priority": cfg.get("priority", "P0"),
+            "run_id": run_id,
+            "git_commit": git_commit,
+            "dataset_fingerprint": dataset_fp,
+            "split_fingerprint": split_fp,
+            "split_path": split_rel,
+            "pairs_fingerprint": pairs_fp,
+            "synthetic_fingerprint": synthetic_fp,
+            "arch": arch,
+            "loss": loss_name,
+            "augmentation": augmentation,
+            "seed": seed,
+            "batch_size": batch_size,
+            "lr": lr,
+            "weight_decay": weight_decay,
+            "max_steps": max_steps,
+            "actual_steps": cur_step,
+            "eval_interval": eval_interval,
+            "raw_train_samples": len(raw_train_ids),
+            "total_pool_samples": len(pool_wafers),
+            "val_samples": len(val_ids),
+            "pos_weight": [round(float(w), 6) for w in pos_weight.tolist()],
+            "best_step": b_step,
+            "best_val_macro_ap": round(float(b_ap), 6),
+            "best_val_valid_ap_classes": int(b_valid_cls),
+            "best_snapshot": snapshot_rel,
+            "device": gpu_name,
+            "peak_vram_mb": cur_peak_vram,
+            "elapsed_sec": round(elapsed_now, 2),
+            "steps_per_sec": round(cur_step / max(elapsed_now, 1e-6), 2),
+            "status": status,
+        }
+
+    def _save_best_checkpoint(
+        cur_step: int,
+        cur_ap: float,
+        cur_valid_cls: int,
+        v_logits: np.ndarray,
+        v_y: np.ndarray,
+        v_ids: list[str],
+    ) -> None:
+        snap_rel = f"snapshots/step_{cur_step:06d}"
+        snap_dir = run_dir / snap_rel
+        snap_dir.mkdir(parents=True, exist_ok=True)
+
         thr_info = fit_val_thresholds(v_y, v_logits, pos_weight=pos_weight, loss_name=loss_name)
         thr_info["best_step"] = cur_step
         thr_info["best_macro_ap"] = cur_ap
+        thr_info["valid_ap_classes"] = int(cur_valid_cls)
+        thr_info["dataset_fingerprint"] = dataset_fp
+        thr_info["split_fingerprint"] = split_fp
+        thr_info["pairs_fingerprint"] = pairs_fp
+        thr_info["synthetic_fingerprint"] = synthetic_fp
+        thr_info["checkpoint_path"] = str(run_dir / "best.pth")
+
         payload = {
             "experiment_id": exp_id,
             "arch": arch,
             "seed": seed,
             "run_id": run_id,
+            "git_commit": git_commit,
+            "dataset_fingerprint": dataset_fp,
+            "split_fingerprint": split_fp,
+            "split_path": split_rel,
+            "pairs_fingerprint": pairs_fp,
+            "synthetic_fingerprint": synthetic_fp,
             "input_shape": list(INPUT_SHAPE),
             "label_order": list(LABEL_ORDER),
             "pos_weight": pos_weight.tolist(),
             "thresholds": thr_info["thresholds"],
             "best_step": cur_step,
             "best_macro_ap": cur_ap,
+            "valid_ap_classes": int(cur_valid_cls),
             "config": cfg,
             "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
         }
-        tmp_ckpt = run_dir / ".tmp_best.pth"
+
+        # Stage all artifacts for `cur_step` inside an isolated step snapshot directory first
+        tmp_ckpt = snap_dir / ".tmp_best.pth"
         torch.save(payload, tmp_ckpt)
-        atomic_copy(tmp_ckpt, run_dir / "best.pth")
+        atomic_copy(tmp_ckpt, snap_dir / "best.pth")
         tmp_ckpt.unlink(missing_ok=True)
-        (run_dir / "thresholds.json").write_text(
-            json.dumps(thr_info, indent=2, ensure_ascii=False), encoding="utf-8"
+
+        atomic_write_text(
+            snap_dir / "thresholds.json",
+            json.dumps(thr_info, indent=2, ensure_ascii=False),
         )
+
+        # Persist validation sample IDs, logits, scores, predictions, and metrics from already computed logits
+        evaluate_from_logits(
+            logits=v_logits,
+            y_true=v_y,
+            sample_ids=v_ids,
+            thresholds=thr_info["thresholds"],
+            exp_id=exp_id,
+            split_name="val",
+            run_dir=snap_dir,
+            save_outputs=True,
+            require_valid=True,
+        )
+
+        meta_now = _build_metadata("running", cur_step, cur_step, cur_ap, cur_valid_cls, snapshot_rel=snap_rel)
+        atomic_write_text(snap_dir / "metadata.json", json.dumps(meta_now, indent=2, ensure_ascii=False))
+
+        # Single atomic commit point: publish pointer index to this complete step snapshot
+        index_doc = {
+            "experiment_id": exp_id,
+            "run_id": run_id,
+            "best_step": cur_step,
+            "best_macro_ap": round(float(cur_ap), 6),
+            "valid_ap_classes": int(cur_valid_cls),
+            "snapshot_rel": snap_rel,
+            "dataset_fingerprint": dataset_fp,
+            "split_fingerprint": split_fp,
+            "pairs_fingerprint": pairs_fp,
+            "synthetic_fingerprint": synthetic_fp,
+            "files": list(SNAPSHOT_FILES),
+        }
+        atomic_write_text(run_dir / "latest_best.json", json.dumps(index_doc, indent=2, ensure_ascii=False))
+
+        # Promote committed snapshot to standard top-level SPEC §5.2 paths and prune superseded snapshots
+        _promote_snapshot_to_run_dir(run_dir, snap_dir, SNAPSHOT_FILES)
+        snaps_root = run_dir / "snapshots"
+        if snaps_root.exists():
+            for child in snaps_root.iterdir():
+                if child.is_dir() and child.resolve() != snap_dir.resolve():
+                    shutil.rmtree(child, ignore_errors=True)
 
     def _flush_train_log() -> None:
         if not log_rows:
@@ -228,14 +449,12 @@ def train(
         g_torch.manual_seed(seed + epoch_idx)
         loader = DataLoader(ep_ds, batch_size=batch_size, shuffle=True, num_workers=0, generator=g_torch)
 
-        for batch_idx, (x_b, y_b, _) in enumerate(loader):
+        for x_b, y_b, _ in loader:
             if global_step >= max_steps:
                 break
             model.train()
             if augmentation == "mixup":
-                start_i = batch_idx * batch_size
-                end_i = min(start_i + x_b.size(0), len(chosen))
-                x_b, y_b = _mixup_batch(x_b, y_b, pool_wafers[chosen[start_i:end_i]], rng)
+                x_b, y_b = _mixup_batch(x_b, y_b, rng)
 
             x_b = x_b.to(dev)
             y_b = y_b.to(dev)
@@ -253,7 +472,7 @@ def train(
 
             if global_step % eval_interval == 0 or global_step == max_steps:
                 model.eval()
-                v_logits, v_y, _ = infer_split_logits(model, val_ds, batch_size=max(batch_size, 256), device=dev)
+                v_logits, v_y, v_ids = infer_split_logits(model, val_ds, batch_size=max(batch_size, 256), device=dev)
                 with torch.no_grad():
                     v_loss = float(
                         criterion(
@@ -263,7 +482,7 @@ def train(
                         .cpu()
                         .item()
                     )
-                macro_ap, valid_cls = compute_macro_ap(v_y, v_logits, require_valid=False)
+                macro_ap, valid_cls = compute_macro_ap(v_y, v_logits, require_valid=True)
                 raw_preds = decode_predictions(v_logits, mode="raw")
                 val_m = compute_metrics(v_y, raw_preds)
 
@@ -272,10 +491,11 @@ def train(
                 if is_best:
                     best_macro_ap = macro_ap
                     best_step = global_step
+                    best_valid_cls = valid_cls
                     best_state_dict = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                     best_val_logits = v_logits
                     best_val_y = v_y
-                    _save_best_checkpoint(global_step, macro_ap, v_logits, v_y)
+                    _save_best_checkpoint(global_step, macro_ap, valid_cls, v_logits, v_y, v_ids)
 
                 elapsed = time.perf_counter() - t0
                 log_rows.append(
@@ -285,6 +505,7 @@ def train(
                         "train_loss": round(loss_val, 6),
                         "val_loss": round(v_loss, 6),
                         "val_macro_ap": round(macro_ap, 6),
+                        "val_valid_ap_classes": int(valid_cls),
                         "val_raw_emr": round(val_m["emr"], 6),
                         "val_raw_macro_f1": round(val_m["macro_f1"], 6),
                         "is_best": int(is_best),
@@ -295,66 +516,25 @@ def train(
                 print(
                     f"[{exp_id} step {global_step}/{max_steps}] "
                     f"train_loss={loss_val:.4f} val_loss={v_loss:.4f} "
-                    f"Macro-AP={macro_ap:.4f} raw_EMR={val_m['emr']:.4f} "
+                    f"Macro-AP={macro_ap:.4f} (valid_cls={valid_cls}/{NUM_CLASSES}) "
+                    f"raw_EMR={val_m['emr']:.4f} "
                     f"{'(*BEST*)' if is_best else ''}"
                 )
 
-    total_sec = time.perf_counter() - t0
-    peak_vram_mb = (
-        round(torch.cuda.max_memory_allocated(dev) / (1024 ** 2), 2) if dev.type == "cuda" else 0.0
-    )
-
     if best_state_dict is None and best_val_logits is None:
         # Fallback if max_steps == 0
-        v_logits, v_y, _ = infer_split_logits(model, val_ds, batch_size=max(batch_size, 256), device=dev)
-        macro_ap, _ = compute_macro_ap(v_y, v_logits, require_valid=False)
+        v_logits, v_y, v_ids = infer_split_logits(model, val_ds, batch_size=max(batch_size, 256), device=dev)
+        macro_ap, valid_cls = compute_macro_ap(v_y, v_logits, require_valid=True)
         best_macro_ap = macro_ap
         best_step = global_step
-        _save_best_checkpoint(global_step, macro_ap, v_logits, v_y)
+        best_valid_cls = valid_cls
+        _save_best_checkpoint(global_step, macro_ap, valid_cls, v_logits, v_y, v_ids)
 
-    metadata = {
-        "experiment_id": exp_id,
-        "priority": cfg.get("priority", "P0"),
-        "run_id": run_id,
-        "git_commit": get_git_commit(),
-        "dataset_fingerprint": corpus.dataset_fingerprint,
-        "split_fingerprint": split_data["split_fingerprint"],
-        "split_path": split_rel,
-        "arch": arch,
-        "loss": loss_name,
-        "augmentation": augmentation,
-        "seed": seed,
-        "batch_size": batch_size,
-        "lr": lr,
-        "weight_decay": weight_decay,
-        "max_steps": max_steps,
-        "actual_steps": global_step,
-        "eval_interval": eval_interval,
-        "raw_train_samples": len(raw_train_ids),
-        "total_pool_samples": len(pool_wafers),
-        "val_samples": len(val_ids),
-        "pos_weight": [round(float(w), 6) for w in pos_weight.tolist()],
-        "best_step": best_step,
-        "best_val_macro_ap": round(float(best_macro_ap), 6),
-        "device": gpu_name,
-        "peak_vram_mb": peak_vram_mb,
-        "elapsed_sec": round(total_sec, 2),
-        "steps_per_sec": round(global_step / max(total_sec, 1e-6), 2),
-        "status": "completed",
-    }
-    (run_dir / "metadata.json").write_text(
-        json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8"
+    final_snap_rel = f"snapshots/step_{best_step:06d}"
+    metadata = _build_metadata(
+        "completed", global_step, best_step, best_macro_ap, best_valid_cls, snapshot_rel=final_snap_rel
     )
-
-    # Save full validation evaluation tables & predictions for the best checkpoint (never touches test!)
-    evaluate_checkpoint(
-        run_dir / "best.pth",
-        split_name="val",
-        corpus=corpus,
-        batch_size=max(batch_size, 256),
-        device=str(dev),
-        save_outputs=True,
-    )
+    atomic_write_text(run_dir / "metadata.json", json.dumps(metadata, indent=2, ensure_ascii=False))
 
     return {
         "run_dir": run_dir,

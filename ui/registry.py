@@ -10,20 +10,12 @@ import pandas as pd
 import streamlit as st
 
 from src.dataset import WaferCorpus, load_data
-from src.paths import REPO_ROOT, resolve_data_path
+from src.paths import REPO_ROOT, resolve_data_path, resolve_registry_path
 from src.predict import load_checkpoint_bundle
 
 
 def get_registry_path() -> Path:
-    drive_reg = resolve_data_path("results/frozen_registry.json")
-    if drive_reg.exists():
-        try:
-            doc = json.loads(drive_reg.read_text(encoding="utf-8"))
-            if doc.get("models"):
-                return drive_reg
-        except Exception:
-            pass
-    return REPO_ROOT / "results" / "frozen_registry.json"
+    return resolve_registry_path()
 
 
 @st.cache_data(show_spinner=False)
@@ -62,6 +54,24 @@ def resolve_registered_models(registry: dict[str, Any]) -> dict[str, dict[str, A
                 "all_runs": runs,
             }
     return available
+
+
+def is_test_demo_unlocked(
+    registry: dict[str, Any],
+    available_models: dict[str, dict[str, Any]],
+) -> bool:
+    """Return True only after D6 unified test evaluation is completed and registry is frozen."""
+    if str(registry.get("status", "")).strip().lower() != "frozen":
+        return False
+    if not available_models:
+        return False
+    for info in available_models.values():
+        run_dir = Path(info["run_dir"])
+        has_test_metrics = (run_dir / "metrics_test.csv").exists()
+        has_test_preds = (run_dir / "predictions.csv").exists()
+        if not (has_test_metrics or has_test_preds):
+            return False
+    return True
 
 
 @st.cache_resource(show_spinner=False)

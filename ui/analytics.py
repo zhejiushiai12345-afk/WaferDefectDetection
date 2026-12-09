@@ -65,6 +65,15 @@ def render_analytics_page() -> None:
         return
 
     avail_splits = sorted(metrics_df["split"].unique().tolist())
+    reg_status = str(registry.get("status", "")).strip().lower()
+    if reg_status != "frozen":
+        avail_splits = [s for s in avail_splits if s != "test"]
+        st.info(
+            f"当前注册表状态为 `{reg_status or 'unfrozen'}`，测试集结果在统一评估并发布 `status=frozen` 前保持封存。"
+        )
+        if not avail_splits:
+            st.warning("当前尚无可供展示的验证集评估文件。")
+            return
     default_split_idx = avail_splits.index("test") if "test" in avail_splits else 0
 
     f1, f2, f3 = st.columns([1, 2, 2])

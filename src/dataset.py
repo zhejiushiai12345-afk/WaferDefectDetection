@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +25,7 @@ import torch
 from torch.utils.data import Dataset
 
 from src import INPUT_SHAPE, LABEL_ORDER, NUM_CLASSES, WAFER_SHAPE
-from src.paths import REPO_ROOT, atomic_copy, get_drive_root, resolve_data_path
+from src.paths import REPO_ROOT, atomic_copy, atomic_write_text, get_drive_root, resolve_data_path
 
 OFFICIAL_GDRIVE_FILE_ID = "1M59pX-lPqL9APBIbp2AKQRTvngeUK8Va"
 
@@ -71,6 +72,204 @@ def hash_wafer(wafer: np.ndarray) -> str:
     """Compute SHA-256 hex digest of normalized uint8(52,52) wafer bytes."""
     arr = np.ascontiguousarray(wafer.astype(np.uint8, copy=False))
     return hashlib.sha256(arr.tobytes()).hexdigest()
+
+
+def canonical_sample_ids(n: int) -> list[str]:
+    """Generate canonical row-indexed sample IDs `wm_00000 .. wm_{n-1}`."""
+    if n <= 0:
+        return []
+    width = max(5, len(str(n - 1)))
+    return [f"wm_{i:0{width}d}" for i in range(n)]
+
+
+def verify_corpus_sample_ids(
+    sample_ids: list[str],
+    n: int,
+    id_to_index: dict[str, int] | None = None,
+) -> None:
+    """Verify length, uniqueness, row-by-row canonical numbering, and index mapping of `sample_ids`."""
+    if len(sample_ids) != n:
+        raise ValueError(f"sample_ids length mismatch: got {len(sample_ids)}, expected {n}")
+    if len(set(sample_ids)) != n:
+        raise ValueError("Duplicate entries detected in corpus sample_ids")
+    expected = canonical_sample_ids(n)
+    if sample_ids != expected:
+        for i, (got, exp) in enumerate(zip(sample_ids, expected)):
+            if got != exp:
+                raise ValueError(
+                    f"Non-canonical or swapped sample_id at row {i}: got '{got}', expected '{exp}'"
+                )
+    if id_to_index is not None:
+        if len(id_to_index) != n:
+            raise ValueError(f"id_to_index length mismatch: got {len(id_to_index)}, expected {n}")
+        for i, sid in enumerate(sample_ids):
+            if id_to_index.get(sid) != i:
+                raise ValueError(
+                    f"Corrupted id_to_index mapping for '{sid}': got {id_to_index.get(sid)}, expected {i}"
+                )
+
+
+def expected_split_name_for_experiment(
+    experiment_id: str,
+    augmentation: str | None = None,
+) -> str | None:
+    """Bind experiment groups & synthetic modes to their mandatory SPEC v2.2 split_name.
+
+    - Group A (`A1`, `A2`, `A3`, `A4`, `A5`, ...): must use `standard`
+    - Group B (`B1`, `B2`, `B3`, `B4`, `B5`, ...): must use `comp_gen`
+    - Compositional augmentations (`union_direct`, `union_denoised`, `mixup`, `cutmix`): must use `comp_gen`
+    """
+    aug = (augmentation or "").strip().lower()
+    exp = str(experiment_id or "").strip().upper()
+
+    group_req: str | None = None
+    if re.fullmatch(r"A\d+(?:[_\-].*)?", exp):
+        group_req = "standard"
+    elif re.fullmatch(r"B\d+(?:[_\-].*)?", exp):
+        group_req = "comp_gen"
+
+    aug_req: str | None = (
+        "comp_gen" if aug in ("union_direct", "union_denoised", "mixup", "cutmix") else None
+    )
+
+    if group_req and aug_req and group_req != aug_req:
+        raise ValueError(
+            f"Conflicting experiment/augmentation split requirement: experiment '{experiment_id}' "
+            f"requires '{group_req}' while augmentation '{augmentation}' requires '{aug_req}'"
+        )
+    return aug_req or group_req
+
+
+def verify_experiment_split_binding(
+    experiment_id: str,
+    split_data: dict[str, Any],
+    augmentation: str | None = None,
+) -> None:
+    """Block runs whose experiment group or augmentation uses an incompatible split_name."""
+    required = expected_split_name_for_experiment(experiment_id, augmentation=augmentation)
+    actual = str(split_data.get("split_name", "")).strip()
+    if required is not None and actual != required:
+        raise ValueError(
+            f"Experiment '{experiment_id}' (augmentation='{augmentation or 'none'}') is bound to "
+            f"split_name='{required}', but received split_name='{actual or 'missing'}'"
+        )
+
+
+def compute_dataset_fingerprint(wafers: np.ndarray, y: np.ndarray) -> str:
+    """Compute canonical 16-char SHA-256 fingerprint over normalized wafers and multi-label targets."""
+    fp_hasher = hashlib.sha256()
+    fp_hasher.update(np.ascontiguousarray(wafers.astype(np.uint8, copy=False)).tobytes())
+    fp_hasher.update(np.ascontiguousarray(y.astype(np.float32, copy=False)).tobytes())
+    return fp_hasher.hexdigest()[:16]
+
+
+def compute_split_fingerprint(split_data: dict[str, Any]) -> str:
+    """Recompute the canonical 16-char SHA-256 fingerprint of a standard or comp_gen split document."""
+    split_name = str(split_data.get("split_name", "")).strip()
+    if split_name == "standard":
+        payload = [
+            split_data["dataset_fingerprint"],
+            split_data["seed"],
+            split_data["train_ids"],
+            split_data["val_ids"],
+            split_data["test_ids"],
+        ]
+    elif split_name == "comp_gen":
+        payload = [
+            split_data["parent_split_fingerprint"],
+            split_data["seed"],
+            split_data["b_two_mix_ratio"],
+            split_data["train_ids"],
+            split_data["val_ids"],
+            split_data["test_ids"],
+        ]
+    else:
+        raise ValueError(f"Unsupported or missing split_name in split JSON: '{split_name}'")
+    return hashlib.sha256(json.dumps(payload).encode("utf-8")).hexdigest()[:16]
+
+
+def verify_split_integrity(
+    corpus: WaferCorpus,
+    split_data: dict[str, Any],
+    split_file: Path | None = None,
+    verify_corpus_bytes: bool = True,
+    experiment_id: str | None = None,
+    augmentation: str | None = None,
+) -> dict[str, str]:
+    """Verify dataset fingerprint, canonical IDs, split fingerprint, experiment binding, and anti-leakage."""
+    verify_corpus_sample_ids(corpus.sample_ids, len(corpus.wafers), corpus.id_to_index)
+
+    if verify_corpus_bytes:
+        actual_corpus_fp = compute_dataset_fingerprint(corpus.wafers, corpus.y)
+        if actual_corpus_fp != corpus.dataset_fingerprint:
+            raise ValueError(
+                f"Corpus dataset_fingerprint mismatch: stored={corpus.dataset_fingerprint}, "
+                f"recomputed={actual_corpus_fp}"
+            )
+
+    if experiment_id is not None or augmentation is not None:
+        verify_experiment_split_binding(experiment_id or "", split_data, augmentation=augmentation)
+
+    expected_ds_fp = split_data.get("dataset_fingerprint")
+    if not expected_ds_fp:
+        raise ValueError("Split file is missing 'dataset_fingerprint'")
+    if str(expected_ds_fp) != corpus.dataset_fingerprint:
+        raise ValueError(
+            f"Dataset version mismatch between corpus ({corpus.dataset_fingerprint}) "
+            f"and split '{split_data.get('split_name')}' ({expected_ds_fp})"
+        )
+
+    stored_split_fp = split_data.get("split_fingerprint")
+    if not stored_split_fp:
+        raise ValueError("Split file is missing 'split_fingerprint'")
+    recomputed_split_fp = compute_split_fingerprint(split_data)
+    if str(stored_split_fp) != recomputed_split_fp:
+        raise ValueError(
+            f"Split fingerprint mismatch for '{split_data.get('split_name')}': "
+            f"stored={stored_split_fp}, recomputed={recomputed_split_fp}"
+        )
+
+    train_ids = split_data.get("train_ids", [])
+    val_ids = split_data.get("val_ids", [])
+    test_ids = split_data.get("test_ids", [])
+    s_tr, s_va, s_te = set(train_ids), set(val_ids), set(test_ids)
+    if len(s_tr) != len(train_ids) or len(s_va) != len(val_ids) or len(s_te) != len(test_ids):
+        raise ValueError("Duplicate sample IDs detected inside train_ids, val_ids, or test_ids")
+    if (s_tr & s_va) or (s_tr & s_te) or (s_va & s_te):
+        raise ValueError("Split has overlapping sample IDs across train/val/test")
+
+    missing_ids = [sid for sid in (train_ids + val_ids + test_ids) if sid not in corpus.id_to_index]
+    if missing_ids:
+        raise ValueError(f"Split references {len(missing_ids)} sample ID(s) missing from corpus (e.g. {missing_ids[:5]})")
+
+    if split_data.get("split_name") == "comp_gen":
+        for sid in train_ids:
+            if int(corpus.orders[corpus.id_to_index[sid]]) >= 3:
+                raise ValueError(f"High-order sample {sid} leaked into comp_gen.train")
+        for sid in val_ids:
+            if int(corpus.orders[corpus.id_to_index[sid]]) >= 3:
+                raise ValueError(f"High-order sample {sid} leaked into comp_gen.val")
+        if split_file is not None:
+            sibling_std = split_file.parent / "standard.json"
+            if sibling_std.exists():
+                std_doc = json.loads(sibling_std.read_text(encoding="utf-8"))
+                if std_doc.get("dataset_fingerprint") != corpus.dataset_fingerprint:
+                    raise ValueError(
+                        f"Sibling standard.json dataset_fingerprint ({std_doc.get('dataset_fingerprint')}) "
+                        f"does not match corpus ({corpus.dataset_fingerprint})"
+                    )
+                if std_doc.get("split_fingerprint") != split_data.get("parent_split_fingerprint"):
+                    raise ValueError(
+                        f"comp_gen parent_split_fingerprint ({split_data.get('parent_split_fingerprint')}) "
+                        f"does not match sibling standard.json ({std_doc.get('split_fingerprint')})"
+                    )
+                if std_doc.get("test_ids") != test_ids:
+                    raise ValueError("comp_gen.test_ids does not match sibling standard.json test_ids")
+
+    return {
+        "dataset_fingerprint": corpus.dataset_fingerprint,
+        "split_fingerprint": str(stored_split_fp),
+    }
 
 
 def verify_and_canonicalize_raw_labels(
@@ -205,16 +404,12 @@ def import_and_save_canonical(source_npz: Path, dest_npz: Path) -> WaferCorpus:
     audit["raw_import_clamped_val3_pixels"] = clamped_val3_pixels
     audit["raw_import_clamped_val3_samples"] = clamped_val3_samples
     n = len(wafers)
-    width = max(5, len(str(n - 1)))
-    sample_ids = [f"wm_{i:0{width}d}" for i in range(n)]
+    sample_ids = canonical_sample_ids(n)
     fine_classes = [label_to_fine_class(y[i]) for i in range(n)]
     orders = y.sum(axis=1).astype(np.int32)
     matrix_hashes = [hash_wafer(wafers[i]) for i in range(n)]
 
-    fp_hasher = hashlib.sha256()
-    fp_hasher.update(np.ascontiguousarray(wafers).tobytes())
-    fp_hasher.update(np.ascontiguousarray(y).tobytes())
-    dataset_fp = fp_hasher.hexdigest()[:16]
+    dataset_fp = compute_dataset_fingerprint(wafers, y)
 
     dest_npz.parent.mkdir(parents=True, exist_ok=True)
     tmp_npz = dest_npz.parent / f".tmp_{dest_npz.name}"
@@ -264,10 +459,39 @@ def load_data(path: str | Path = "data/raw.npz") -> WaferCorpus:
         else:
             wafers = z["wafers"].astype(np.uint8)
             y = z["y"].astype(np.float32)
+            n = len(wafers)
+            if wafers.ndim != 3 or wafers.shape[1:] != WAFER_SHAPE:
+                raise ValueError(f"Invalid wafers shape in {resolved}: {wafers.shape}")
+            if y.ndim != 2 or y.shape != (n, NUM_CLASSES):
+                raise ValueError(f"Invalid label shape in {resolved}: {y.shape}; expected ({n}, {NUM_CLASSES})")
+            if np.any((wafers < 0) | (wafers > 2)):
+                raise ValueError(f"Canonical dataset {resolved} contains illegal wafer values outside {{0, 1, 2}}")
+            if not np.all((wafers != 0).any(axis=(1, 2))):
+                raise ValueError(f"Canonical dataset {resolved} contains wafer(s) with empty valid region")
+            if not np.all(np.isin(y, [0.0, 1.0])):
+                raise ValueError(f"Canonical dataset {resolved} contains non-binary label values")
+
             sample_ids = [str(s) for s in z["sample_ids"].tolist()]
             fine_classes = [str(s) for s in z["fine_classes"].tolist()]
             matrix_hashes = [str(s) for s in z["matrix_hashes"].tolist()]
             dataset_fp = str(z["dataset_fingerprint"].item())
+
+            recomputed_fp = compute_dataset_fingerprint(wafers, y)
+            if recomputed_fp != dataset_fp:
+                raise ValueError(
+                    f"Corrupted or mismatched dataset_fingerprint in {resolved}: "
+                    f"stored={dataset_fp}, recomputed={recomputed_fp}"
+                )
+            verify_corpus_sample_ids(sample_ids, n)
+
+            expected_fcs = [label_to_fine_class(y[i]) for i in range(n)]
+            if fine_classes != expected_fcs:
+                raise ValueError(f"Corrupted or mismatched fine_classes in {resolved}")
+
+            expected_hashes = [hash_wafer(wafers[i]) for i in range(n)]
+            if matrix_hashes != expected_hashes:
+                raise ValueError(f"Corrupted or mismatched matrix_hashes in {resolved}")
+
             audit = json.loads(str(z["audit_json"].item()))
             orders = y.sum(axis=1).astype(np.int32)
             return WaferCorpus(
@@ -480,11 +704,13 @@ def make_splits(
 
     if save_dir is not None:
         save_dir.mkdir(parents=True, exist_ok=True)
-        (save_dir / "standard.json").write_text(
-            json.dumps(standard_split, indent=2, ensure_ascii=False), encoding="utf-8"
+        atomic_write_text(
+            save_dir / "standard.json",
+            json.dumps(standard_split, indent=2, ensure_ascii=False),
         )
-        (save_dir / "comp_gen.json").write_text(
-            json.dumps(comp_gen_split, indent=2, ensure_ascii=False), encoding="utf-8"
+        atomic_write_text(
+            save_dir / "comp_gen.json",
+            json.dumps(comp_gen_split, indent=2, ensure_ascii=False),
         )
 
     return standard_split, comp_gen_split

@@ -12,7 +12,7 @@ import torch
 
 from src import INPUT_SHAPE, LABEL_ORDER, NUM_CLASSES
 from src.dataset import encode, label_to_fine_class, validate_wafer
-from src.evaluate import DECODE_MODES, decode_predictions, sigmoid
+from src.evaluate import DECODE_MODES, decode_predictions, resolve_checkpoint_thresholds, sigmoid
 from src.model import build_model
 from src.paths import resolve_data_path
 
@@ -90,18 +90,7 @@ def load_checkpoint_bundle(
     if not str(payload["experiment_id"]).strip():
         raise ValueError("Checkpoint experiment_id cannot be empty")
 
-    thresholds = payload.get("thresholds")
-    if thresholds is None and ckpt_path is not None:
-        thr_file = ckpt_path.parent / "thresholds.json"
-        if thr_file.exists():
-            thresholds = json.loads(thr_file.read_text(encoding="utf-8")).get("thresholds")
-
-    if thresholds is None:
-        raise ValueError("Checkpoint lacks fitted validation thresholds (`thresholds` field or sibling thresholds.json)")
-
-    thr_arr = np.asarray(thresholds, dtype=np.float32)
-    if thr_arr.shape != (NUM_CLASSES,) or np.any((thr_arr <= 0.0) | (thr_arr >= 1.0)):
-        raise ValueError(f"Invalid validation thresholds in checkpoint: {thresholds}")
+    thr_arr = resolve_checkpoint_thresholds(payload, ckpt_path=ckpt_path)
 
     dev = torch.device(device)
     model = build_model(str(payload["arch"]), num_classes=NUM_CLASSES)
@@ -123,6 +112,10 @@ def load_checkpoint_bundle(
             "run_id": payload.get("run_id"),
             "best_step": payload.get("best_step"),
             "best_macro_ap": payload.get("best_macro_ap"),
+            "dataset_fingerprint": payload.get("dataset_fingerprint"),
+            "split_fingerprint": payload.get("split_fingerprint"),
+            "pairs_fingerprint": payload.get("pairs_fingerprint"),
+            "synthetic_fingerprint": payload.get("synthetic_fingerprint"),
             "checkpoint_path": str(ckpt_path) if ckpt_path else None,
         },
     }
