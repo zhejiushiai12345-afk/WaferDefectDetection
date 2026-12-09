@@ -226,10 +226,39 @@ def run_domain_shift_audit(out_dir: Path | None = None, mirror_drive: bool = Tru
 
     assert len(pairs) == len(b2_wafers) == len(b3_wafers)
 
-    b2_rows, b3_rows = [], []
+    b2_rows, b3_rows, pair_decomp_rows = [], [], []
     for i, rec in enumerate(pairs):
         fc = str(rec["fine_class"])
         has_s = "S" in fc.split("+")
+        ia = corpus.id_to_index[str(rec["source_id_a"])]
+        ib = corpus.id_to_index[str(rec["source_id_b"])]
+        wa = corpus.wafers[ia]
+        wb = corpus.wafers[ib]
+        valid = (wa != 0) & (wb != 0)
+        n_valid = max(int(valid.sum()), 1)
+        fa = (wa == 2) & valid
+        fb = (wb == 2) & valid
+        p_a = float(fa.sum()) / n_valid
+        p_b = float(fb.sum()) / n_valid
+        p_inter = float((fa & fb).sum()) / n_valid
+        p_union = float((fa | fb).sum()) / n_valid
+        # Exact identity: p_union == p_a + p_b - p_inter
+        assert abs(p_union - (p_a + p_b - p_inter)) < 1e-9
+        pair_decomp_rows.append(
+            {
+                "pair_id": str(rec["pair_id"]),
+                "fine_class": fc,
+                "class_a": str(rec["class_a"]),
+                "class_b": str(rec["class_b"]),
+                "has_scratch": has_s,
+                "p_a": p_a,
+                "p_b": p_b,
+                "p_inter": p_inter,
+                "p_union": p_union,
+                "p_indep_ref": p_a + p_b - p_a * p_b,
+                "overlap_vs_indep": p_inter - (p_a * p_b),
+            }
+        )
         common = {
             "sample_id": str(rec["pair_id"]),
             "fine_class": fc,
@@ -243,6 +272,50 @@ def run_domain_shift_audit(out_dir: Path | None = None, mirror_drive: bool = Tru
 
     df_b2 = pd.DataFrame(b2_rows)
     df_b3 = pd.DataFrame(b3_rows)
+    df_pair_decomp_raw = pd.DataFrame(pair_decomp_rows)
+
+    decomp_summary_rows = []
+    for a, b in ALLOWED_TWO_MIX_COMBINATIONS:
+        fc = f"{a}+{b}"
+        sub = df_pair_decomp_raw[df_pair_decomp_raw["fine_class"] == fc]
+        real_fc_fr = float(df_real[df_real["fine_class"] == fc]["fail_ratio"].mean())
+        decomp_summary_rows.append(
+            {
+                "fine_class": fc,
+                "class_a": a,
+                "class_b": b,
+                "has_scratch": ("S" in (a, b)),
+                "n_pairs": len(sub),
+                "real_2mix_fail_ratio": round(real_fc_fr, 6),
+                "p_a_mean": round(float(sub["p_a"].mean()), 6),
+                "p_b_mean": round(float(sub["p_b"].mean()), 6),
+                "p_inter_mean": round(float(sub["p_inter"].mean()), 6),
+                "p_union_mean": round(float(sub["p_union"].mean()), 6),
+                "excess_over_real": round(float(sub["p_union"].mean()) - real_fc_fr, 6),
+                "p_indep_ref_mean": round(float(sub["p_indep_ref"].mean()), 6),
+                "overlap_minus_indep": round(float(sub["overlap_vs_indep"].mean()), 6),
+            }
+        )
+    # Append overall aggregate row
+    all_real_fr = float(df_real["fail_ratio"].mean())
+    decomp_summary_rows.append(
+        {
+            "fine_class": "ALL_13",
+            "class_a": "*",
+            "class_b": "*",
+            "has_scratch": None,
+            "n_pairs": len(df_pair_decomp_raw),
+            "real_2mix_fail_ratio": round(all_real_fr, 6),
+            "p_a_mean": round(float(df_pair_decomp_raw["p_a"].mean()), 6),
+            "p_b_mean": round(float(df_pair_decomp_raw["p_b"].mean()), 6),
+            "p_inter_mean": round(float(df_pair_decomp_raw["p_inter"].mean()), 6),
+            "p_union_mean": round(float(df_pair_decomp_raw["p_union"].mean()), 6),
+            "excess_over_real": round(float(df_pair_decomp_raw["p_union"].mean()) - all_real_fr, 6),
+            "p_indep_ref_mean": round(float(df_pair_decomp_raw["p_indep_ref"].mean()), 6),
+            "overlap_minus_indep": round(float(df_pair_decomp_raw["overlap_vs_indep"].mean()), 6),
+        }
+    )
+    df_pair_decomp = pd.DataFrame(decomp_summary_rows)
 
     # Check exact valid-mask alignment between real 2-mixed and synthetic pools
     real_masks = set(df_real["mask_hash"])
@@ -353,6 +426,7 @@ def run_domain_shift_audit(out_dir: Path | None = None, mirror_drive: bool = Tru
         "domain_shift_summary.csv": df_summary,
         "domain_shift_by_class.csv": df_by_class,
         "domain_shift_discriminator.csv": df_disc,
+        "pair_union_decomposition.csv": df_pair_decomp,
     }
 
     target_dir = out_dir or (REPO_ROOT / "results" / "error_analysis")
@@ -378,6 +452,14 @@ def run_domain_shift_audit(out_dir: Path | None = None, mirror_drive: bool = Tru
                 f"iso_le2_px={r['iso_le2_count_mean']:6.2f} | cc_cnt={r['cc_count_mean']:6.2f} | "
                 f"largest_cc={r['largest_cc_ratio_mean']:.4f}"
             )
+    print("\n=== PAIR-LEVEL EXACT UNION DECOMPOSITION (p_union = p_A + p_B - p_inter) ===")
+    for _, r in df_pair_decomp.iterrows():
+        print(
+            f"  {r['fine_class']:6s} (n={int(r['n_pairs']):4d}): Real={r['real_2mix_fail_ratio']:.4f} | "
+            f"p_A={r['p_a_mean']:.4f} + p_B={r['p_b_mean']:.4f} - p_inter={r['p_inter_mean']:.4f} = "
+            f"p_union={r['p_union_mean']:.4f} (excess={r['excess_over_real']:+.4f}, inter-pApB={r['overlap_minus_indep']:+.4f})"
+        )
+
     print("\n=== SOURCE-DISJOINT DISCRIMINATOR ROC-AUC (5 repeats) ===")
     for _, r in df_disc.iterrows():
         print(
