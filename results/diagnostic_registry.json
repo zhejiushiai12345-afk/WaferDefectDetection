@@ -1,0 +1,16 @@
+{
+  "version": "2.2",
+  "status": "frozen",
+  "scope": "post_d6_diagnostic_controls",
+  "created_at": "2026-12-09T21:00:00+08:00",
+  "note": "Post-D6 diagnostic control runs kept separate from the 10 pre-registered models in results/frozen_registry.json.",
+  "models": {
+    "B2_real_resample": {
+      "priority": "diagnostic_post_d6",
+      "demo_seed": 42,
+      "runs": {
+        "42": "B2_real_resample/seed42/run_20261209_124737"
+      }
+    }
+  }
+}
