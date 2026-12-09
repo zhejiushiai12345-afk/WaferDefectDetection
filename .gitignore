@@ -1,0 +1,32 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Large data, synthetic pools, checkpoints, and raw run outputs (stored in Google Drive)
+data/*.npz
+data/*.npy
+data/*.pkl
+synthetic/*.npz
+synthetic/*.npy
+results/**/*.pth
+results/**/*.pt
+results/**/predictions*.csv
+
+# Keep directory placeholders & small metadata if explicitly tracked
+!results/frozen_registry.json
+!splits/*.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
