@@ -13,6 +13,7 @@ Implements:
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 from pathlib import Path
@@ -570,7 +571,7 @@ def evaluate_from_logits(
         for base_name, new_df in (("metrics.csv", df_m), ("per_class.csv", df_pc)):
             combined_path = run_dir / base_name
             if combined_path.exists():
-                old_df = pd.read_csv(combined_path)
+                old_df = pd.read_csv(io.StringIO(combined_path.read_text(encoding="utf-8")))
                 old_df = old_df[old_df["split"] != split_name]
                 merged_df = pd.concat([old_df, new_df], ignore_index=True)
             else:

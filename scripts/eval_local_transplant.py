@@ -14,6 +14,7 @@ Enforces the frozen Stage 2 evaluation protocol:
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import sys
 from pathlib import Path
@@ -147,7 +148,7 @@ def run_evaluation(
         pred_csv = run_dir / "predictions.csv"
         if not pred_csv.exists():
             raise FileNotFoundError(f"Missing test predictions.csv for {exp_id} at '{pred_csv}'")
-        df = pd.read_csv(pred_csv)
+        df = pd.read_csv(io.StringIO(pred_csv.read_text(encoding="utf-8")))
         sids = df["sample_id"].tolist()
         y_true = np.array([json.loads(s) for s in df["y_true"]], dtype=np.int32)
         if y_ref is None:

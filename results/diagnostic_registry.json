@@ -11,6 +11,20 @@
       "runs": {
         "42": "B2_real_resample/seed42/run_20261209_124737"
       }
+    },
+    "B6_local_s5": {
+      "priority": "post_d6_local_transplant",
+      "demo_seed": 42,
+      "runs": {
+        "42": "B6_local_s5/seed42/run_20261209_175615"
+      }
+    },
+    "B6_local_all13": {
+      "priority": "post_d6_local_transplant",
+      "demo_seed": 42,
+      "runs": {
+        "42": "B6_local_all13/seed42/run_20261209_180831"
+      }
     }
   }
 }
