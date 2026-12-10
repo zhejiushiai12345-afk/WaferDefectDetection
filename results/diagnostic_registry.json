@@ -25,6 +25,13 @@
       "runs": {
         "42": "B6_local_all13/seed42/run_20261209_180831"
       }
+    },
+    "B6_full_or_all13": {
+      "priority": "post_d6_local_transplant",
+      "demo_seed": 42,
+      "runs": {
+        "42": "B6_full_or_all13/seed42/run_20261210_062702"
+      }
     }
   }
 }
