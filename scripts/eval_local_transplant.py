@@ -40,6 +40,13 @@ DEFAULT_CANDIDATES: tuple[str, ...] = ("B6_local_s5", "B6_local_all13")
 PAIRED_SPECS_SEED42: tuple[tuple[str, str], ...] = (
     # Primary pre-registered comparison
     ("B6_local_all13", "B2_real_resample"),
+    # Causal 2-factor decomposition on identical 2,253 diversified pairs (when B6_full_or_all13 is included)
+    ("B6_full_or_all13", "B2"),
+    ("B6_local_all13", "B6_full_or_all13"),
+    ("B6_full_or_all13", "B3"),
+    ("B6_full_or_all13", "B2_real_resample"),
+    ("B6_full_or_all13", "B1"),
+    ("B6_full_or_all13", "B6_local_s5"),
     # Secondary all-13 comparisons
     ("B6_local_all13", "B1"),
     ("B6_local_all13", "B4"),
@@ -307,6 +314,20 @@ def run_evaluation(
         (df_paired["decode_mode"] == "val_threshold+constraint") & (df_paired["scope"] == "order_3_4")
     ][["model_a", "model_b", "emr_a", "emr_b", "a_corrected_b", "a_regressed_b", "net_diff", "delta_pp", "mcnemar_exact_p"]]
     print(sub_p.to_string(index=False))
+
+    if "B6_full_or_all13" in data and "B6_local_all13" in data and "B2" in data:
+        r_div = sub_p[(sub_p["model_a"] == "B6_full_or_all13") & (sub_p["model_b"] == "B2")].iloc[0]
+        r_op = sub_p[(sub_p["model_a"] == "B6_local_all13") & (sub_p["model_b"] == "B6_full_or_all13")].iloc[0]
+        r_tot = sub_p[(sub_p["model_a"] == "B6_local_all13") & (sub_p["model_b"] == "B2")].iloc[0]
+        print(
+            "\n[2-FACTOR CAUSAL ATTRIBUTION (order_3_4 n=1,700, val_threshold+constraint)]\n"
+            f"  1) Pure pair diversity (B6_full_or_all13 vs old B2): {r_div['emr_a']*100:.2f}% vs {r_div['emr_b']*100:.2f}% "
+            f"| corr={int(r_div['a_corrected_b'])}, reg={int(r_div['a_regressed_b'])}, net={int(r_div['net_diff']):+d} ({r_div['delta_pp']:+.2f} pp, p={r_div['mcnemar_exact_p']:.4g})\n"
+            f"  2) Pure local transplant (B6_local_all13 vs B6_full_or_all13, same 2,253 pairs): {r_op['emr_a']*100:.2f}% vs {r_op['emr_b']*100:.2f}% "
+            f"| corr={int(r_op['a_corrected_b'])}, reg={int(r_op['a_regressed_b'])}, net={int(r_op['net_diff']):+d} ({r_op['delta_pp']:+.2f} pp, p={r_op['mcnemar_exact_p']:.4g})\n"
+            f"  3) Total combined shift (B6_local_all13 vs old B2): {r_tot['emr_a']*100:.2f}% vs {r_tot['emr_b']*100:.2f}% "
+            f"| net={int(r_tot['net_diff']):+d} ({r_tot['delta_pp']:+.2f} pp)"
+        )
 
     if "B6_local_all13" in data and "B2_real_resample" in data:
         row_gate = sub_p[(sub_p["model_a"] == "B6_local_all13") & (sub_p["model_b"] == "B2_real_resample")].iloc[0]

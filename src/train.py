@@ -124,6 +124,7 @@ SUPPORTED_AUGMENTATIONS: tuple[str, ...] = (
     "proxy_random_or",
     "local_transplant_s5",
     "local_transplant_all13",
+    "full_or_all13",
 )
 
 
@@ -422,16 +423,18 @@ def train(
         augmentation_mode = f"offline_{augmentation}_pool"
         target_aug = int(cfg.get("target_augmented_samples", len(p_recs)))
         generated_aug = len(syn_wafers)
-    elif augmentation in ("local_transplant_s5", "local_transplant_all13"):
+    elif augmentation in ("local_transplant_s5", "local_transplant_all13", "full_or_all13"):
         pairs_rel = cfg.get("pairs_path")
         if not pairs_rel:
             raise ValueError(f"Augmentation '{augmentation}' requires 'pairs_path' in config")
         expected_subset = "s5" if augmentation == "local_transplant_s5" else None
+        recon_variant = "full_or" if augmentation == "full_or_all13" else "local_transplant"
         lt_check = verify_local_transplant_manifest(
             corpus=corpus,
             split_data=split_data,
             pairs_path=pairs_rel,
             expected_subset=expected_subset,
+            variant=recon_variant,
         )
         exp_fp = cfg.get("expected_pairs_fingerprint")
         if exp_fp and str(lt_check["pairs_fingerprint"]) != str(exp_fp):

@@ -181,8 +181,11 @@ def test_stage2_train_smoke_split_binding_and_fingerprint_lock(
     # Split binding checks
     assert expected_split_name_for_experiment("B6_local_s5", "local_transplant_s5") == "comp_gen"
     assert expected_split_name_for_experiment("B6_local_all13", "local_transplant_all13") == "comp_gen"
+    assert expected_split_name_for_experiment("B6_full_or_all13", "full_or_all13") == "comp_gen"
     with pytest.raises(ValueError, match="Conflicting"):
         expected_split_name_for_experiment("A1", "local_transplant_all13")
+    with pytest.raises(ValueError, match="Conflicting"):
+        expected_split_name_for_experiment("A1", "full_or_all13")
 
     res = build_local_transplant_manifests(corpus, cg_split["train_ids"], ratio=0.25, seed=42)
     saved = save_local_transplant_artifacts(
@@ -216,10 +219,18 @@ def test_stage2_train_smoke_split_binding_and_fingerprint_lock(
     with pytest.raises(ValueError, match="pairs_fingerprint mismatch"):
         train(bad_cfg, device_override="cpu")
 
-    # Smoke train & val-evaluate BOTH B6_local_s5 and B6_local_all13
+    # Smoke train & val-evaluate B6_local_s5, B6_local_all13, and same-pair B6_full_or_all13
+    v13_full = verify_local_transplant_manifest(
+        corpus, cg_split, saved["local_transplant_all13_pairs"], variant="full_or"
+    )
+    assert v13_full["pairs_fingerprint"] == v13["pairs_fingerprint"]
+    assert v13_full["num_pairs"] == v13["num_pairs"]
+    assert np.all((v13["wafers"] == 2) <= (v13_full["wafers"] == 2))
+
     for exp_id, aug, p_path, v_check in (
         ("B6_local_s5", "local_transplant_s5", saved["local_transplant_s5_pairs"], vs5),
         ("B6_local_all13", "local_transplant_all13", saved["local_transplant_all13_pairs"], v13),
+        ("B6_full_or_all13", "full_or_all13", saved["local_transplant_all13_pairs"], v13_full),
     ):
         cfg = {
             **proj["base_cfg"],
@@ -270,4 +281,14 @@ def test_frozen_repo_b6_configs_queue_and_manifests_align() -> None:
     assert q_ids == [
         ("B6_local_s5", 42, "configs/B6_local_s5.json"),
         ("B6_local_all13", 42, "configs/B6_local_all13.json"),
+    ]
+
+    # Same-pair Full OR attribution control matches B6_local_all13 & B2 hyperparams and frozen all-13 manifest
+    cfg_fo = json.loads((REPO_ROOT / "configs" / "B6_full_or_all13.json").read_text(encoding="utf-8"))
+    q_fo = json.loads((REPO_ROOT / "run_queue_full_or_all13.json").read_text(encoding="utf-8"))
+    for key in ("arch", "loss", "split_path", "seed", "batch_size", "lr", "weight_decay", "max_steps", "eval_interval", "weight_cap", "pairs_path", "expected_pairs_fingerprint", "target_augmented_samples", "synthetic_ratio"):
+        assert cfg_fo[key] == cfg_13[key]
+    assert cfg_fo["augmentation"] == "full_or_all13"
+    assert [(e["experiment_id"], e["seed"], e["config"]) for e in q_fo["queue"]] == [
+        ("B6_full_or_all13", 42, "configs/B6_full_or_all13.json")
     ]

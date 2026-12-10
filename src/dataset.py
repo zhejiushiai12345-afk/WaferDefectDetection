@@ -139,6 +139,7 @@ def expected_split_name_for_experiment(
         "real_resample",
         "local_transplant_s5",
         "local_transplant_all13",
+        "full_or_all13",
     ):
         aug_req = "comp_gen"
     elif aug in ("proxy_full_or", "proxy_local_or", "proxy_random_or"):

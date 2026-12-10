@@ -2583,8 +2583,17 @@ def verify_local_transplant_manifest(
     split_data: dict[str, Any],
     pairs_path: str | Path,
     expected_subset: str | None = None,
+    variant: str = "local_transplant",
 ) -> dict[str, Any]:
-    """Strictly verify a local_transplant JSONL manifest against raw corpus & `comp_gen.train_ids`."""
+    """Strictly verify a local_transplant JSONL manifest against raw corpus & `comp_gen.train_ids`.
+
+    Supports reconstructing either `variant="local_transplant"` (default) or same-pair
+    `variant="full_or"` while verifying manifest integrity and bit-exact pixel counts.
+    """
+    v_key = variant.strip().lower()
+    if v_key not in ("local_transplant", "full_or"):
+        raise ValueError(f"Unsupported local_transplant verification variant '{variant}'")
+
     pairs = load_pairs_manifest(pairs_path)
     pair_ids = [str(r["pair_id"]) for r in pairs]
     if len(set(pair_ids)) != len(pair_ids):
@@ -2633,11 +2642,16 @@ def verify_local_transplant_manifest(
         if "mask_hash" in r and hash_wafer(va.astype(np.uint8)) != str(r["mask_hash"]):
             raise ValueError(f"Record '{r['pair_id']}' mask_hash mismatch")
 
-        w_rec = reconstruct_local_transplant_wafer(wa, wb, r, variant="local_transplant")
-        if int((w_rec == 2).sum()) != int(r["local_fails"]):
-            raise ValueError(f"Record '{r['pair_id']}' local_fails mismatch")
-        if int(((w_rec == 2) & (wa != 2)).sum()) != int(r["net_added_pixels"]):
-            raise ValueError(f"Record '{r['pair_id']}' net_added_pixels mismatch")
+        if v_key == "local_transplant":
+            w_rec = reconstruct_local_transplant_wafer(wa, wb, r, variant="local_transplant")
+            if int((w_rec == 2).sum()) != int(r["local_fails"]):
+                raise ValueError(f"Record '{r['pair_id']}' local_fails mismatch")
+            if int(((w_rec == 2) & (wa != 2)).sum()) != int(r["net_added_pixels"]):
+                raise ValueError(f"Record '{r['pair_id']}' net_added_pixels mismatch")
+        else:
+            w_rec = reconstruct_local_transplant_wafer(wa, wb, r, variant="full_or")
+            if int((w_rec == 2).sum()) != int(r["full_or_fails"]):
+                raise ValueError(f"Record '{r['pair_id']}' full_or_fails mismatch")
         wafers_out.append(w_rec)
 
     pairs_fp = compute_pairs_fingerprint(pairs)
