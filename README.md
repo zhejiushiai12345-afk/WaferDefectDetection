@@ -8,6 +8,7 @@
 
 | 查收目标 | 推荐阅读入口 | 说明 |
 | :--- | :--- | :--- |
+| 全周期演进时间线 | [`docs/PROJECT_EVOLUTION_TIMELINE.md`](docs/PROJECT_EVOLUTION_TIMELINE.md) | 从立项计划书、v2.0→v2.2 纠偏、D1–D6 冻结到局部移植与二因子归因的全程演进梳理 |
 | 项目背景与立项方案 | [`docs/计划书.docx`](docs/计划书.docx) / [`docs/PRD.md`](docs/PRD.md) | 课程计划书原稿与产品需求规范 |
 | 技术方案与任务拆解 | [`docs/SPEC.md`](docs/SPEC.md) / [`docs/TASKS.md`](docs/TASKS.md) | 数据划分、模型与评测协议、分工清单 |
 | 全部实验流水与最终测试指标 | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) | 10 组预注册冻结模型（A1–A5、B1–B5）、4 组 D6 后诊断/延拓对照与 6 组代理实验汇总 |
@@ -27,6 +28,7 @@
 
 ---
 
+- 全周期演进时间线：[docs/PROJECT_EVOLUTION_TIMELINE.md](docs/PROJECT_EVOLUTION_TIMELINE.md)
 - 产品与实验规范：[docs/PRD.md](docs/PRD.md) ｜ [docs/SPEC.md](docs/SPEC.md) ｜ [docs/TASKS.md](docs/TASKS.md)
 - 实验流水记录：[docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)
 - 误差与域偏移分析：[docs/ERROR_ANALYSIS.md](docs/ERROR_ANALYSIS.md)
