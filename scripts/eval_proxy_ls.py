@@ -2,9 +2,9 @@
 
 Never reads or touches `standard.test`. Requires an explicit `--seed` and supports evaluating either
 all 4 arms or an explicit subset (e.g. `--seed 43 --arms P_LS_none P_LS_local_or`), writing isolated
-per-seed outputs under `results/proxy_ls_eval/seed{seed}/` so prior seed results are never overwritten.
+per-seed outputs to a new local directory. An explicit mirror always gets a fresh directory.
 
-Evaluates each requested arm's latest completed checkpoint for `seed` on:
+Evaluates each requested arm's independently recorded or only completed checkpoint for `seed` on:
 1. `eval_ls_ids` (200 hash-deduplicated held-out real `L+S` wafers):
    - Primary metric: `raw@0.5` EMR (plus `val_threshold` and `val_threshold+constraint`)
    - `S` miss rate (FN_S), `L` miss rate (FN_L), extra false positives
@@ -38,7 +38,8 @@ from src.augment import compute_pairs_fingerprint, load_pairs_manifest
 from src.dataset import WaferDataset, load_data, verify_split_integrity
 from src.evaluate import DECODE_MODES, compute_macro_ap, decode_predictions, infer_split_logits, resolve_checkpoint_thresholds
 from src.model import build_model
-from src.paths import atomic_copy, atomic_write_text, get_drive_root
+from src.archive import load_checked_checkpoint, verify_run_file
+from src.paths import archive_index, get_drive_root, report_directories, write_text_batch
 
 PROXY_ARMS: tuple[str, ...] = ("P_LS_none", "P_LS_full_or", "P_LS_local_or", "P_LS_rand_or")
 PAIRED_ARMS: tuple[tuple[str, str], ...] = (
@@ -80,7 +81,7 @@ def _resolve_paired_arms(selected_arms: Sequence[str]) -> list[tuple[str, str]]:
     return pairs
 
 
-def _find_latest_completed_run(exp_id: str, seed: int) -> Path:
+def _find_completed_run(exp_id: str, seed: int) -> Path:
     drive_root = get_drive_root(create=False)
     base = drive_root / "results" / exp_id / f"seed{seed}"
     if not base.exists():
@@ -97,7 +98,13 @@ def _find_latest_completed_run(exp_id: str, seed: int) -> Path:
                 candidates.append(child)
     if not candidates:
         raise FileNotFoundError(f"No completed run found for {exp_id} seed={seed} under {base}")
-    return candidates[-1]
+    index = archive_index()
+    pinned = [p for p in candidates if f"{exp_id}/seed{seed}/{p.name}" in index]
+    if len(pinned) == 1:
+        return pinned[0]
+    if len(candidates) != 1:
+        raise ValueError(f"Ambiguous completed runs for {exp_id} seed={seed} under {base}")
+    return candidates[0]
 
 
 def _load_baseline_seed_tables(baseline_seed: int) -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
@@ -120,14 +127,18 @@ def evaluate_proxy_ls(
     seed: int,
     arms: Sequence[str] | None = None,
     out_dir: Path | None = None,
-    mirror_drive: bool = True,
+    mirror_drive: bool = False,
     device: str = "cpu",
     data_path: str | Path = "data/raw.npz",
     split_path: str | Path | None = None,
     baseline_seed: int | None = 42,
 ) -> dict[str, Any]:
-    seed = int(seed)
-    selected_arms = _resolve_arms(arms)
+    if type(seed) is not int or not 0 <= seed < 2**32:
+        raise ValueError("Proxy seed must be an integer in [0, 2**32)")
+    expected = ("P_LS_none", "P_LS_local_or") if seed == 43 else PROXY_ARMS
+    selected_arms = _resolve_arms(expected if arms is None else arms)
+    if mirror_drive and set(selected_arms) != set(expected):
+        raise ValueError("Partial proxy evaluation is local only. Omit --mirror-drive.")
     selected_pairs = _resolve_paired_arms(selected_arms)
 
     corpus = load_data(data_path)
@@ -135,7 +146,7 @@ def evaluate_proxy_ls(
     if not sp_path.is_absolute():
         sp_path = REPO_ROOT / sp_path
     split_data = json.loads(sp_path.read_text(encoding="utf-8"))
-    verified_fp = verify_split_integrity(corpus, split_data, split_file=sp_path)
+    verified_fp = verify_split_integrity(corpus, split_data, split_file=sp_path, require_parent=True)
 
     eval_ls_ids = split_data["eval_ls_ids"]
     eval_l_ids = split_data["eval_single_l_ids"]
@@ -156,9 +167,13 @@ def evaluate_proxy_ls(
     y_l_ref: np.ndarray | None = None
 
     for exp_id in selected_arms:
-        run_dir = _find_latest_completed_run(exp_id, seed=seed)
+        run_dir = _find_completed_run(exp_id, seed=seed)
         ckpt_path = run_dir / "best.pth"
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        rel = f"{exp_id}/seed{seed}/{run_dir.name}"
+        if rel in archive_index():
+            verify_run_file(rel, run_dir / "thresholds.json")
+            verify_run_file(rel, run_dir / "metadata.json")
+        ckpt = load_checked_checkpoint(ckpt_path)
         meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
 
         # Hard provenance & seed isolation checks (never silently read a wrong seed or arm)
@@ -167,13 +182,18 @@ def evaluate_proxy_ls(
                 f"Experiment mismatch under {run_dir}: expected {exp_id}, "
                 f"got meta={meta.get('experiment_id')} ckpt={ckpt.get('experiment_id')}"
             )
-        meta_seed = int(meta.get("seed", -1))
-        ckpt_seed = int(ckpt.get("seed", ckpt.get("config", {}).get("seed", -1)))
-        if meta_seed != seed or ckpt_seed != seed:
+        meta_seed = meta.get("seed")
+        ckpt_seed = ckpt.get("seed", ckpt.get("config", {}).get("seed"))
+        if type(meta_seed) is not int or type(ckpt_seed) is not int or meta_seed != seed or ckpt_seed != seed:
             raise ValueError(
                 f"Seed mismatch under {run_dir}: requested seed={seed}, "
                 f"got meta.seed={meta_seed}, ckpt.seed={ckpt_seed}"
             )
+        if meta.get("run_id") != run_dir.name or ckpt.get("run_id") != run_dir.name:
+            raise ValueError(f"Run identity mismatch for {rel}")
+        for field in ("dataset_fingerprint", "split_fingerprint", "pairs_fingerprint", "best_step"):
+            if meta.get(field) != ckpt.get(field):
+                raise ValueError(f"Metadata/checkpoint {field} mismatch for {rel}")
         if str(ckpt["dataset_fingerprint"]) != verified_fp["dataset_fingerprint"]:
             raise ValueError(
                 f"Dataset fingerprint mismatch for {exp_id} seed={seed}: "
@@ -274,7 +294,8 @@ def evaluate_proxy_ls(
             )
 
     paired_rows: list[dict[str, Any]] = []
-    assert y_ls_ref is not None and y_l_ref is not None
+    if y_ls_ref is None or y_l_ref is None:
+        raise ValueError("No valid proxy arms were selected")
     for mode in DECODE_MODES:
         for arm_a, arm_b in selected_pairs:
             ok_a = np.all(preds_by_arm[arm_a]["ls"][mode] == y_ls_ref, axis=1)
@@ -304,21 +325,21 @@ def evaluate_proxy_ls(
             )
 
     df_sum = pd.DataFrame(summary_rows)
-    df_pair = pd.DataFrame(paired_rows)
-
-    target_dir = out_dir or (REPO_ROOT / "results" / "proxy_ls_eval" / f"seed{seed}")
-    target_dir.mkdir(parents=True, exist_ok=True)
-    drive_dir = (get_drive_root(create=True) / "results" / "proxy_ls_eval" / f"seed{seed}") if mirror_drive else None
-    sum_fname = f"proxy_ls_seed{seed}_summary.csv"
-    pair_fname = f"proxy_ls_seed{seed}_paired.csv"
-    written_paths: dict[str, Path] = {}
-    for key, fname, df in (("summary_csv", sum_fname, df_sum), ("paired_csv", pair_fname, df_pair)):
-        dst = target_dir / fname
-        atomic_write_text(dst, df.to_csv(index=False))
-        written_paths[key] = dst
-        if drive_dir is not None and drive_dir.resolve() != target_dir.resolve():
-            drive_dir.mkdir(parents=True, exist_ok=True)
-            atomic_copy(dst, drive_dir / fname)
+    df_pair = pd.DataFrame(paired_rows, columns=[
+        "seed", "decode_mode", "scope", "arm_a", "arm_b", "both_correct",
+        "a_correct_b_wrong", "b_correct_a_wrong", "both_wrong", "net_diff", "emr_diff_pp",
+        "mcnemar_exact_p", "single_L_fp_S_a", "single_L_fp_S_b", "single_L_fp_S_delta",
+    ])
+    target_dir, drive_dir = report_directories(f"proxy-ls-{seed}", out_dir, mirror_drive)
+    written_paths = {
+        "summary_csv": target_dir / f"proxy_ls_seed{seed}_summary.csv",
+        "paired_csv": target_dir / f"proxy_ls_seed{seed}_paired.csv",
+    }
+    tables = {written_paths["summary_csv"]: df_sum.to_csv(index=False),
+              written_paths["paired_csv"]: df_pair.to_csv(index=False)}
+    if drive_dir is not None:
+        tables.update({drive_dir / path.name: text for path, text in tables.items()})
+    write_text_batch(tables)
 
     print(f"=== HELD-OUT REAL L+S PROXY EVALUATION (seed={seed}, arms={selected_arms}, Primary: raw@0.5) ===")
     print(f"Saved -> {written_paths['summary_csv']} & {written_paths['paired_csv']}")
@@ -394,16 +415,18 @@ def main() -> None:
         type=str,
         nargs="+",
         choices=PROXY_ARMS,
-        default=list(PROXY_ARMS),
-        help="Explicit list of proxy arms to evaluate (default: all 4 arms)",
+        default=None,
+        help="Explicit list of proxy arms to evaluate (default: registered seed-43 pair or all four seed-42 arms)",
     )
     parser.add_argument(
         "--out-dir",
         type=str,
         default=None,
-        help="Optional output directory (default: results/proxy_ls_eval/seed{seed})",
+        help="Optional output directory (default: new local temporary directory)",
     )
-    parser.add_argument("--no-drive-mirror", action="store_true")
+    mirror = parser.add_mutually_exclusive_group()
+    mirror.add_argument("--mirror-drive", action="store_true", help="Copy this recheck to a fresh Drive directory")
+    mirror.add_argument("--no-drive-mirror", action="store_true", help="Keep results local (default)")
     parser.add_argument("--device", type=str, default="cpu")
     parser.add_argument("--data-path", type=str, default="data/raw.npz")
     parser.add_argument("--split-path", type=str, default=None)
@@ -418,7 +441,7 @@ def main() -> None:
         seed=args.seed,
         arms=args.arms,
         out_dir=Path(args.out_dir) if args.out_dir else None,
-        mirror_drive=not args.no_drive_mirror,
+        mirror_drive=args.mirror_drive,
         device=args.device,
         data_path=args.data_path,
         split_path=args.split_path,

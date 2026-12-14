@@ -3,7 +3,7 @@
 Strictly uses ONLY Group B's allowed training data (`comp_gen.train` order-2 real wafers +
 offline `B2.npz`, `B3.npz`, `pairs.jsonl`). Never reads `val_ids` or `test_ids`.
 
-Outputs reproducible CSVs under `results/error_analysis/`:
+A new report directory contains the following CSVs.
 - `domain_shift_summary.csv`: Overall, Scratch-containing (5 classes), and non-Scratch (8 classes) feature comparison
 - `domain_shift_by_class.csv`: Per-fine-class morphological comparison across the 13 two-mixed classes
 - `domain_shift_discriminator.csv`: Strictly source-disjoint Real-vs-B2 and Real-vs-B3 LogisticRegression ROC-AUC
@@ -29,9 +29,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.augment import ALLOWED_TWO_MIX_COMBINATIONS, load_pairs_manifest
+from src.augment import ALLOWED_TWO_MIX_COMBINATIONS, load_pairs_manifest, load_verified_union_pool
 from src.dataset import hash_wafer, load_data, verify_split_integrity
-from src.paths import atomic_copy, atomic_write_text, get_drive_root, resolve_data_path
+from src.paths import atomic_copy, atomic_write_text, report_directories, resolve_data_path
 
 STRUCT_8 = np.ones((3, 3), dtype=int)
 ALLOWED_FC_SET = {f"{a}+{b}" for a, b in ALLOWED_TWO_MIX_COMBINATIONS}
@@ -129,7 +129,8 @@ def evaluate_source_disjoint_discriminator(
         # Assert zero source-wafer overlap between train and eval synthetic partitions
         tr_used = set(syn_tr["source_id_a"]) | set(syn_tr["source_id_b"])
         ev_used = set(syn_ev["source_id_a"]) | set(syn_ev["source_id_b"])
-        assert not (tr_used & ev_used), "Source wafer leakage detected between train and eval splits!"
+        if tr_used & ev_used:
+            raise ValueError("Source wafer leakage between discriminator train and evaluation splits")
 
         perm_real = rng.permutation(real_indices)
         r_pt = int(round(0.6 * len(perm_real)))
@@ -157,11 +158,11 @@ def evaluate_source_disjoint_discriminator(
     }
 
 
-def run_domain_shift_audit(out_dir: Path | None = None, mirror_drive: bool = True) -> dict[str, pd.DataFrame]:
+def run_domain_shift_audit(out_dir: Path | None = None, mirror_drive: bool = False) -> dict[str, pd.DataFrame]:
     corpus = load_data("data/raw.npz")
     cg_path = REPO_ROOT / "splits" / "comp_gen.json"
     cg = json.loads(cg_path.read_text(encoding="utf-8"))
-    verify_split_integrity(corpus, cg, split_file=cg_path)
+    verify_split_integrity(corpus, cg, split_file=cg_path, require_parent=True)
 
     # Strictly comp_gen.train real samples only (ZERO val/test access):
     # collect Normal (order 0), allowed single-defect sources (order 1 excl NF/R), and real 2-mixed (order 2)
@@ -219,12 +220,12 @@ def run_domain_shift_audit(out_dir: Path | None = None, mirror_drive: bool = Tru
     df_real_01 = pd.DataFrame(real_01_rows)
 
     pairs = load_pairs_manifest("synthetic/pairs.jsonl")
-    with np.load(resolve_data_path("synthetic/B2.npz"), allow_pickle=False) as z2:
-        b2_wafers = z2["wafers"].astype(np.uint8)
-    with np.load(resolve_data_path("synthetic/B3.npz"), allow_pickle=False) as z3:
-        b3_wafers = z3["wafers"].astype(np.uint8)
-
-    assert len(pairs) == len(b2_wafers) == len(b3_wafers)
+    b2_wafers, _, _, _ = load_verified_union_pool(
+        corpus, cg, resolve_data_path("synthetic/B2.npz"), "synthetic/pairs.jsonl", "union_direct",
+    )
+    b3_wafers, _, _, _ = load_verified_union_pool(
+        corpus, cg, resolve_data_path("synthetic/B3.npz"), "synthetic/pairs.jsonl", "union_denoised",
+    )
 
     b2_rows, b3_rows, pair_decomp_rows = [], [], []
     for i, rec in enumerate(pairs):
@@ -243,7 +244,8 @@ def run_domain_shift_audit(out_dir: Path | None = None, mirror_drive: bool = Tru
         p_inter = float((fa & fb).sum()) / n_valid
         p_union = float((fa | fb).sum()) / n_valid
         # Exact identity: p_union == p_a + p_b - p_inter
-        assert abs(p_union - (p_a + p_b - p_inter)) < 1e-9
+        if not abs(p_union - (p_a + p_b - p_inter)) < 1e-9:
+            raise ValueError("Intersection/union pixel counts are inconsistent")
         pair_decomp_rows.append(
             {
                 "pair_id": str(rec["pair_id"]),
@@ -429,9 +431,7 @@ def run_domain_shift_audit(out_dir: Path | None = None, mirror_drive: bool = Tru
         "pair_union_decomposition.csv": df_pair_decomp,
     }
 
-    target_dir = out_dir or (REPO_ROOT / "results" / "error_analysis")
-    target_dir.mkdir(parents=True, exist_ok=True)
-    drive_dir = get_drive_root(create=True) / "results" / "error_analysis" if mirror_drive else None
+    target_dir, drive_dir = report_directories("domain_shift_audit", out_dir, mirror_drive)
 
     for fname, df in tables.items():
         dst = target_dir / fname
@@ -473,11 +473,13 @@ def run_domain_shift_audit(out_dir: Path | None = None, mirror_drive: bool = Tru
 def main() -> None:
     parser = argparse.ArgumentParser(description="Audit train-only morphological domain shift: Real 2-mix vs B2 vs B3")
     parser.add_argument("--out-dir", type=str, default=None)
-    parser.add_argument("--no-drive-mirror", action="store_true")
+    mirror = parser.add_mutually_exclusive_group()
+    mirror.add_argument("--mirror-drive", action="store_true", help="Copy this recheck to a fresh Drive directory")
+    mirror.add_argument("--no-drive-mirror", action="store_true", help="Keep results local (default)")
     args = parser.parse_args()
 
     out = Path(args.out_dir) if args.out_dir else None
-    run_domain_shift_audit(out_dir=out, mirror_drive=not args.no_drive_mirror)
+    run_domain_shift_audit(out_dir=out, mirror_drive=args.mirror_drive)
 
 
 if __name__ == "__main__":

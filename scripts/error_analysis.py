@@ -1,7 +1,7 @@
-"""Reproducible paired sample-level error analysis on frozen test predictions (B1-B5 + A2).
+"""Reproducible paired sample-level error analysis on frozen test predictions (B1-B5, A2 and B2_real_resample).
 
 Reads strictly from `results/frozen_registry.json` and each locked run's `predictions.csv` &
-`thresholds.json`, exporting reproducible CSV summaries to `results/error_analysis/`:
+`thresholds.json`, exporting CSV summaries into a new local review directory:
 - `order4_breakdown.csv`: Order-4 (n=400) EMR, FN/FP types, cardinality & per-class FN/FP
 - `order34_per_class_errors.csv`: Order 3+4 (n=1,700) per-class FN/FP across decode modes
 - `paired_contingency.csv`: McNemar paired exact-match tables across model pairs
@@ -26,11 +26,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src import LABEL_ORDER, NUM_CLASSES
-from src.paths import atomic_copy, atomic_write_text, get_drive_root, resolve_data_path, resolve_registry_path
+from src import DECODE_MODES, LABEL_ORDER, NUM_CLASSES
+from src.archive import verify_run_file
+from src.paths import read_registry, report_directories, resolve_data_path, resolve_registry_path, write_text_batch
 
-DECODE_MODES = ("raw", "val_threshold", "val_threshold+constraint")
-DEFAULT_EXPS = ("A2", "B1", "B2", "B3", "B4", "B5")
+DEFAULT_EXPS = ("A2", "B1", "B2", "B3", "B4", "B5", "B2_real_resample")
 PAIRED_COMPARISONS = (
     ("B1", "B2"),
     ("B3", "B2"),
@@ -52,9 +52,10 @@ def load_frozen_predictions(
     exps: tuple[str, ...] = DEFAULT_EXPS,
     registry_path: Path | None = None,
     diagnostic_registry_path: Path | None = None,
+    include_all_diagnostics: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], np.ndarray, list[str], tuple[str, ...]]:
     reg_file = resolve_registry_path(registry_path)
-    reg = json.loads(reg_file.read_text(encoding="utf-8"))
+    reg = read_registry(reg_file)
     if str(reg.get("status", "")).strip().lower() != "frozen":
         raise RuntimeError(f"Registry at '{reg_file}' is not frozen (status={reg.get('status')}).")
 
@@ -63,11 +64,14 @@ def load_frozen_predictions(
 
     diag_file = diagnostic_registry_path or (REPO_ROOT / "results" / "diagnostic_registry.json")
     if diag_file.exists():
-        diag_reg = json.loads(diag_file.read_text(encoding="utf-8"))
+        diag_reg = read_registry(diag_file)
+        if diag_reg["status"] != "frozen" or set(diag_reg["models"]) & set(models):
+            raise ValueError("Expected an independent frozen diagnostic registry")
         for k, v in diag_reg.get("models", {}).items():
             if k not in models:
                 models[k] = v
-                exp_list.append(k)
+                if include_all_diagnostics and k not in exp_list:
+                    exp_list.append(k)
 
     data: dict[str, dict[str, Any]] = {}
     y_ref: np.ndarray | None = None
@@ -79,6 +83,8 @@ def load_frozen_predictions(
         demo_seed = str(models[exp].get("demo_seed", 42))
         rel_run = models[exp]["runs"][demo_seed]
         run_dir = resolve_data_path(Path("results") / rel_run)
+        verify_run_file(rel_run, run_dir / "predictions.csv")
+        verify_run_file(rel_run, run_dir / "thresholds.json")
         df = pd.read_csv(run_dir / "predictions.csv")
         sids = df["sample_id"].tolist()
         y_true = np.array([json.loads(s) for s in df["y_true"]], dtype=np.int32)
@@ -96,12 +102,15 @@ def load_frozen_predictions(
             **{m: np.array([json.loads(s) for s in df[f"pred_{m}"]], dtype=np.int32) for m in DECODE_MODES},
         }
 
-    assert y_ref is not None and sids_ref is not None
+    if y_ref is None or sids_ref is None:
+        raise ValueError("Missing frozen predictions")
     return data, y_ref, sids_ref, tuple(exp_list)
 
 
-def run_error_analysis(out_dir: Path | None = None, mirror_drive: bool = True) -> dict[str, pd.DataFrame]:
-    data, y_true, _, all_exps = load_frozen_predictions()
+def run_error_analysis(
+    out_dir: Path | None = None, mirror_drive: bool = False, include_all_diagnostics: bool = False,
+) -> dict[str, pd.DataFrame]:
+    data, y_true, _, all_exps = load_frozen_predictions(include_all_diagnostics=include_all_diagnostics)
     orders = y_true.sum(axis=1)
     masks = {
         "overall": np.ones(len(y_true), dtype=bool),
@@ -271,17 +280,10 @@ def run_error_analysis(out_dir: Path | None = None, mirror_drive: bool = True) -
         "threshold_flip_causes.csv": df_flips,
     }
 
-    target_dir = out_dir or (REPO_ROOT / "results" / "error_analysis")
-    target_dir.mkdir(parents=True, exist_ok=True)
-    drive_dir = get_drive_root(create=True) / "results" / "error_analysis" if mirror_drive else None
+    target_dir, drive_dir = report_directories("error_analysis", out_dir, mirror_drive)
 
-    for fname, df in tables.items():
-        csv_text = df.to_csv(index=False)
-        dst = target_dir / fname
-        atomic_write_text(dst, csv_text)
-        if drive_dir is not None and drive_dir.resolve() != target_dir.resolve():
-            drive_dir.mkdir(parents=True, exist_ok=True)
-            atomic_copy(dst, drive_dir / fname)
+    write_text_batch({root / name: df.to_csv(index=False)
+                      for root in (target_dir, drive_dir) if root is not None for name, df in tables.items()})
 
     return tables
 
@@ -289,11 +291,15 @@ def run_error_analysis(out_dir: Path | None = None, mirror_drive: bool = True) -
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run reproducible paired error analysis on frozen B1-B5 predictions")
     parser.add_argument("--out-dir", type=str, default=None)
-    parser.add_argument("--no-drive-mirror", action="store_true")
+    parser.add_argument("--include-all-diagnostics", action="store_true",
+                        help="Include later B6 runs in addition to the seven historical experiments")
+    mirror = parser.add_mutually_exclusive_group()
+    mirror.add_argument("--mirror-drive", action="store_true", help="Copy this recheck to a fresh Drive directory")
+    mirror.add_argument("--no-drive-mirror", action="store_true", help="Keep results local (default)")
     args = parser.parse_args()
 
     out = Path(args.out_dir) if args.out_dir else None
-    tables = run_error_analysis(out_dir=out, mirror_drive=not args.no_drive_mirror)
+    tables = run_error_analysis(out, args.mirror_drive, args.include_all_diagnostics)
     print("Exported reproducible error analysis tables:")
     for k, df in tables.items():
         print(f" - {k}: {len(df)} rows")

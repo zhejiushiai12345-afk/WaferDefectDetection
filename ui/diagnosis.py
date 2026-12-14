@@ -23,104 +23,30 @@ from ui.registry import (
     is_test_demo_unlocked,
     load_defect_knowledge,
     load_demo_cases,
+    load_reviewed_split,
     resolve_registered_models,
     try_load_corpus,
 )
 
 
-def _get_split_test_ids() -> set[str]:
-    cg_path = REPO_ROOT / "splits" / "comp_gen.json"
-    std_path = REPO_ROOT / "splits" / "standard.json"
-    for p in (cg_path, std_path):
-        if p.exists():
-            try:
-                doc = json.loads(p.read_text(encoding="utf-8"))
-                return set(doc.get("test_ids", []))
-            except Exception:
-                continue
-    return set()
-
-
-def _get_unseen_high_order_test_ids() -> set[str]:
-    cg_path = REPO_ROOT / "splits" / "comp_gen.json"
-    if not cg_path.exists():
-        return set()
-    try:
-        doc = json.loads(cg_path.read_text(encoding="utf-8"))
-        return set(doc.get("test_subsets", {}).get("order_3_4", []))
-    except Exception:
-        return set()
-
-
-def _fallback_val_cases(corpus: Any = None) -> list[dict[str, Any]]:
-    """Build safe development-stage sample selector strictly from validation IDs (never touches test)."""
-    if corpus is None:
-        corpus = try_load_corpus()
-    if corpus is None:
-        return []
-    cg_path = REPO_ROOT / "splits" / "comp_gen.json"
-    std_path = REPO_ROOT / "splits" / "standard.json"
-    split_path = cg_path if cg_path.exists() else std_path
-    if not split_path.exists():
-        return []
-
-    doc = json.loads(split_path.read_text(encoding="utf-8"))
-    val_ids = doc.get("val_ids", [])
-    test_id_set = set(doc.get("test_ids", [])) | _get_split_test_ids()
+def _fallback_cases(corpus: Any, ids: list[str], split: str) -> list[dict[str, Any]]:
+    """Sample only from the independently verified list for the active split."""
     seen_orders: dict[int, int] = {}
     cases: list[dict[str, Any]] = []
-    for sid in val_ids:
-        if sid in test_id_set or sid not in corpus.id_to_index:
-            continue
-        idx = corpus.id_to_index[sid]
-        order = int(corpus.orders[idx])
-        fc = corpus.fine_classes[idx]
-        if seen_orders.get(order, 0) < 2 or fc in ("S", "NF"):
-            if len(cases) >= 8 and fc not in ("S", "NF"):
-                continue
-            seen_orders[order] = seen_orders.get(order, 0) + 1
-            cases.append(
-                {
-                    "case_id": sid,
-                    "sample_id": sid,
-                    "split": "val",
-                    "title": f"[验证集] {sid} | {fc} ({order}阶)",
-                }
-            )
-        if len(cases) >= 10:
-            break
-    return cases
-
-
-def _fallback_test_cases(corpus: Any = None) -> list[dict[str, Any]]:
-    """Build verified test sample selector from splits/comp_gen.json after D6 unified test evaluation."""
-    if corpus is None:
-        corpus = try_load_corpus()
-    cg_path = REPO_ROOT / "splits" / "comp_gen.json"
-    if corpus is None or not cg_path.exists():
-        return []
-    cg = json.loads(cg_path.read_text(encoding="utf-8"))
-    test_ids = cg.get("test_ids", [])
-    seen_orders: dict[int, int] = {}
-    cases: list[dict[str, Any]] = []
-    for sid in test_ids:
+    prefix = "[验证集] " if split == "val" else ""
+    for sid in ids:
         if sid not in corpus.id_to_index:
             continue
         idx = corpus.id_to_index[sid]
         order = int(corpus.orders[idx])
         fc = corpus.fine_classes[idx]
-        if seen_orders.get(order, 0) < 2 or fc in ("S", "NF"):
-            if len(cases) >= 8 and fc not in ("S", "NF"):
-                continue
-            seen_orders[order] = seen_orders.get(order, 0) + 1
-            cases.append(
-                {
-                    "case_id": sid,
-                    "sample_id": sid,
-                    "split": "test",
-                    "title": f"{sid} | {fc} ({order}阶)",
-                }
-            )
+        if fc not in ("S", "NF") and (seen_orders.get(order, 0) >= 2 or len(cases) >= 8):
+            continue
+        seen_orders[order] = seen_orders.get(order, 0) + 1
+        cases.append({
+            "case_id": sid, "sample_id": sid, "split": split,
+            "title": f"{prefix}{sid} | {fc} ({order}阶)",
+        })
         if len(cases) >= 10:
             break
     return cases
@@ -132,31 +58,36 @@ def select_diagnosis_cases(
     corpus: Any = None,
     demo_file: Path | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Return `(case_split, cases)` enforcing test-set sealing before D6 freeze.
-
-    - Before D6 unified test evaluation is completed and published (`status == 'frozen'`):
-      returns `('val', _fallback_val_cases)` strictly from `val_ids` (zero test exposure).
-    - After D6 freeze:
-      loads curated `assets/demo_cases.json` (verified against `test_ids`) or `_fallback_test_cases`.
-    """
+    """Expose only reviewed validation IDs until test publication has been verified."""
+    if corpus is None:
+        corpus = try_load_corpus()
+    if corpus is None:
+        return "val", []
+    try:
+        active = "comp_gen" if (REPO_ROOT / "splits/comp_gen.json").is_file() else "standard"
+        doc = load_reviewed_split(active)
+    except (OSError, ValueError, KeyError) as exc:
+        st.warning(f"内置案例划分无法核验，已停用案例选择。{exc}")
+        return "val", []
     if not is_test_demo_unlocked(registry, available_models):
-        return "val", _fallback_val_cases(corpus=corpus)
+        return "val", _fallback_cases(corpus, doc["val_ids"], "val")
 
-    test_id_set = _get_split_test_ids()
+    test_ids = set(doc["test_ids"])
     dfile = demo_file if demo_file is not None else (REPO_ROOT / "assets" / "demo_cases.json")
-    raw_cases: list[dict[str, Any]] = []
-    if dfile.exists():
-        if demo_file is None:
-            raw_cases = load_demo_cases(dfile.stat().st_mtime)
-        else:
-            raw_cases = json.loads(dfile.read_text(encoding="utf-8")).get("cases", [])
-
-    verified_cases = [
-        c for c in raw_cases if c.get("sample_id") in test_id_set
-    ]
-    if not verified_cases:
-        verified_cases = _fallback_test_cases(corpus=corpus)
-    return "test", verified_cases
+    verified_cases = []
+    if dfile.is_file():
+        try:
+            raw = (load_demo_cases(dfile.stat().st_mtime_ns) if demo_file is None
+                   else json.loads(dfile.read_text(encoding="utf-8"))["cases"])
+            if not isinstance(raw, list):
+                raise ValueError("Invalid demo cases")
+            verified_cases = [
+                c for c in raw if isinstance(c, dict) and isinstance(c.get("title"), str)
+                and c.get("sample_id") in test_ids and c["sample_id"] in corpus.id_to_index
+            ]
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            st.warning(f"预置案例无效，改用核验过的测试名单。{exc}")
+    return "test", verified_cases or _fallback_cases(corpus, doc["test_ids"], "test")
 
 
 def render_diagnosis_page() -> None:
@@ -170,7 +101,6 @@ def render_diagnosis_page() -> None:
     knowledge = load_defect_knowledge()
     corpus = try_load_corpus()
     case_split, builtin_cases = select_diagnosis_cases(registry, available_models, corpus=corpus)
-    unseen_b_ids = _get_unseen_high_order_test_ids() if case_split == "test" else set()
 
     if case_split != "test":
         st.info(
@@ -203,7 +133,7 @@ def render_diagnosis_page() -> None:
                     y_true = corpus.y[idx]
                     prefix = "" if case_split == "test" else "[验证集] "
                     sample_label = f"{prefix}{sid}（真值: {corpus.fine_classes[idx]}，{int(corpus.orders[idx])}阶）"
-                    is_unseen_high_order = (case_split == "test") and (sid in unseen_b_ids)
+                    is_unseen_high_order = case_split == "test" and int(corpus.orders[idx]) in (3, 4)
         else:
             up = st.file_uploader("上传 52×52 离散晶圆文件 (.npy, ≤1MB, 仅含 0/1/2)", type=["npy"])
             if up is not None:
@@ -238,7 +168,7 @@ def render_diagnosis_page() -> None:
 
     c_img, c_meta = st.columns([1, 2])
     with c_img:
-        st.plotly_chart(make_wafer_figure(wafer, title=sample_label or "输入晶圆图"), use_container_width=True)
+        st.plotly_chart(make_wafer_figure(wafer, title=sample_label or "输入晶圆图"))
         st.caption("图例：深灰=背景(0) ｜ 蓝色=合格晶粒(1) ｜ 红色=失效晶粒(2)")
     with c_meta:
         valid_cnt = int((wafer != 0).sum())
@@ -272,13 +202,15 @@ def render_diagnosis_page() -> None:
         compare_ids.append(primary_model_id)
 
     preds_by_model: dict[str, dict[str, Any]] = {}
+    bundles: dict[str, dict[str, Any]] = {}
     comp_rows: list[dict[str, Any]] = []
     for mid in compare_ids:
         info = available_models[mid]
         try:
-            bundle = get_cached_model_bundle(str(info["checkpoint"]), info["mtime"])
+            bundle = get_cached_model_bundle(str(info["checkpoint"]), info["mtime_ns"])
             res = predict(wafer, bundle, decode_mode=decode_mode)
             preds_by_model[mid] = res
+            bundles[mid] = bundle
             row: dict[str, Any] = {
                 "模型": mid,
                 "架构": res["arch"],
@@ -301,7 +233,7 @@ def render_diagnosis_page() -> None:
 
     st.markdown("#### 多模型同屏对比")
     if comp_rows:
-        st.dataframe(pd.DataFrame(comp_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(comp_rows), hide_index=True)
 
     # 2. Detailed 8-dim score breakdown & Grad-CAM for primary model
     if primary_model_id and primary_model_id in preds_by_model:
@@ -321,7 +253,7 @@ def render_diagnosis_page() -> None:
             if y_true is not None:
                 r_item["真值"] = int(y_true[i] >= 0.5)
             score_rows.append(r_item)
-        st.dataframe(pd.DataFrame(score_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(score_rows), hide_index=True)
 
         # Process troubleshooting hints
         st.markdown("#### 潜在工艺排查方向（静态知识库）")
@@ -336,8 +268,7 @@ def render_diagnosis_page() -> None:
         # Tiled Multi-Label Grad-CAM
         st.markdown(f"#### `{primary_model_id}` 多标签 Grad-CAM 关注区域")
         st.caption("注：Grad-CAM 仅反映模型对应类别 Logit 的空间梯度关注区域，不代表逐晶粒定位真值或物理因果证明。")
-        p_info = available_models[primary_model_id]
-        p_bundle = get_cached_model_bundle(str(p_info["checkpoint"]), p_info["mtime"])
+        p_bundle = bundles[primary_model_id]
 
         cam_targets = list(p_res["active_classes"])
         manual_cls = st.selectbox(
@@ -364,5 +295,4 @@ def render_diagnosis_page() -> None:
                         title = f"{primary_model_id} | {cls_code} ({tag})"
                         st.plotly_chart(
                             make_gradcam_figure(wafer, cam_out["heatmap"], title=title),
-                            use_container_width=True,
                         )

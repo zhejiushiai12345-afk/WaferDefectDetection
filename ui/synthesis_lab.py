@@ -11,6 +11,7 @@ import numpy as np
 import streamlit as st
 
 from src import LABEL_ORDER
+from src.archive import verify_document
 from src.augment import ALLOWED_SINGLE_SOURCES, make_paired_b2_b3
 from src.dataset import label_to_fine_class
 from src.paths import REPO_ROOT, resolve_data_path
@@ -19,13 +20,14 @@ from ui.charts import make_wafer_figure
 from ui.registry import (
     get_cached_model_bundle,
     get_current_registry,
+    load_reviewed_split,
     resolve_registered_models,
     try_load_corpus,
 )
 
 
-@st.cache_data(show_spinner=False)
-def _load_pairs_manifest(_mtime: float, path_str: str) -> list[dict[str, Any]]:
+def _load_pairs_manifest(mtime_ns: int, path_str: str) -> list[dict[str, Any]]:
+    _ = mtime_ns
     p = Path(path_str)
     if not p.exists():
         return []
@@ -34,6 +36,7 @@ def _load_pairs_manifest(_mtime: float, path_str: str) -> list[dict[str, Any]]:
         line = line.strip()
         if line:
             rows.append(json.loads(line))
+    verify_document("synthetic/pairs.jsonl", rows)
     return rows
 
 
@@ -50,7 +53,11 @@ def render_synthesis_lab_page() -> None:
         st.warning("尚未检测到本地规范化数据集 `data/raw.npz` 或 `splits/comp_gen.json`。请先运行 `python -m src.dataset --download`。")
         return
 
-    cg = json.loads(cg_file.read_text(encoding="utf-8"))
+    try:
+        cg = load_reviewed_split("comp_gen", corpus)
+    except (OSError, ValueError, KeyError) as exc:
+        st.warning(f"训练划分无法核验，已停用合成。{exc}")
+        return
     train_single_by_cls: dict[str, list[str]] = {c: [] for c in LABEL_ORDER}
     for sid in cg["train_ids"]:
         idx = corpus.id_to_index[sid]
@@ -60,7 +67,13 @@ def render_synthesis_lab_page() -> None:
     pairs_path = resolve_data_path("synthetic/pairs.jsonl")
     if not pairs_path.exists():
         pairs_path = REPO_ROOT / "synthetic" / "pairs.jsonl"
-    manifest = _load_pairs_manifest(pairs_path.stat().st_mtime if pairs_path.exists() else 0.0, str(pairs_path))
+    try:
+        manifest = _load_pairs_manifest(pairs_path.stat().st_mtime_ns if pairs_path.exists() else 0, str(pairs_path))
+    except (OSError, ValueError, TypeError) as exc:
+        st.warning(f"配对清单无法核验，已停用该清单的预设配对。{exc}")
+        manifest = []
+    if "syn_random_pick" in st.session_state and st.session_state["syn_random_pick"] not in manifest:
+        del st.session_state["syn_random_pick"]
 
     # Build typical presets dynamically from manifest / training pool
     presets: dict[str, dict[str, Any]] = {}
@@ -141,6 +154,9 @@ def render_synthesis_lab_page() -> None:
         st.warning("所选类别在 `comp_gen.train` 中无单缺陷样本。")
         return
 
+    if sid_a not in train_single_by_cls.get(cls_a, []) or sid_b not in train_single_by_cls.get(cls_b, []):
+        st.warning("配对中的来源与核验过的训练名单不符，已拒绝合成。")
+        return
     ia = corpus.id_to_index[sid_a]
     ib = corpus.id_to_index[sid_b]
     wa, wb = corpus.wafers[ia], corpus.wafers[ib]
@@ -154,9 +170,9 @@ def render_synthesis_lab_page() -> None:
         st.error(f"配对被合成契约合法拦截：{exc}")
         c1, c2 = st.columns(2)
         with c1:
-            st.plotly_chart(make_wafer_figure(wa, f"源图 A: {sid_a} ({cls_a})"), use_container_width=True)
+            st.plotly_chart(make_wafer_figure(wa, f"源图 A: {sid_a} ({cls_a})"))
         with c2:
-            st.plotly_chart(make_wafer_figure(wb, f"源图 B: {sid_b} ({cls_b})"), use_container_width=True)
+            st.plotly_chart(make_wafer_figure(wb, f"源图 B: {sid_b} ({cls_b})"))
         return
 
     diff_mask = (out_b2 == 2) & (out_b3 == 1)
@@ -164,17 +180,14 @@ def render_synthesis_lab_page() -> None:
     with g1:
         st.plotly_chart(
             make_wafer_figure(wa, f"源图 A: {sid_a} ({cls_a}, 失效={meta['source_a_fails_raw']})"),
-            use_container_width=True,
         )
     with g2:
         st.plotly_chart(
             make_wafer_figure(wb, f"源图 B: {sid_b} ({cls_b}, 失效={meta['source_b_fails_raw']})"),
-            use_container_width=True,
         )
     with g3:
         st.plotly_chart(
             make_wafer_figure(out_b2, f"B2 直接并集 (失效={meta['b2_fails']})"),
-            use_container_width=True,
         )
     with g4:
         st.plotly_chart(
@@ -183,7 +196,6 @@ def render_synthesis_lab_page() -> None:
                 f"B3 去噪并集 (失效={meta['b3_fails']}, 亮黄删点={meta['deleted_pixels']})",
                 highlight_mask=diff_mask,
             ),
-            use_container_width=True,
         )
 
     st.caption(
@@ -225,8 +237,12 @@ def render_synthesis_lab_page() -> None:
             st.info("B1 / B3 正式模型权重尚未登记在 `frozen_registry.json` 中；登记后可在本页直接运行同图推理。")
         elif st.button("对当前 B3 合成图运行 B1 / B3 对比推理"):
             for mid in b_models:
-                bundle = get_cached_model_bundle(str(avail[mid]["checkpoint"]), avail[mid]["mtime"])
-                r = predict(out_b3, bundle, decode_mode="val_threshold+constraint")
+                try:
+                    bundle = get_cached_model_bundle(str(avail[mid]["checkpoint"]), avail[mid]["mtime_ns"])
+                    r = predict(out_b3, bundle, decode_mode="val_threshold+constraint")
+                except (OSError, ValueError, RuntimeError) as exc:
+                    st.warning(f"模型 {mid} 无法加载或推理，已跳过。{exc}")
+                    continue
                 st.write(
                     f"- **`{mid}`** 预测组合: `{r['fine_class']}` ｜ 8维Sigmoid得分: "
                     + ", ".join(f"{LABEL_ORDER[i]}:{r['scores'][i]:.2f}" for i in range(8))

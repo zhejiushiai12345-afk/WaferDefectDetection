@@ -4,14 +4,14 @@ Strictly uses ONLY `comp_gen.train` samples (ZERO validation or test access).
 On the EXACT same diversified 2,253 strictly valid-mask-matched pairs (and its verbatim 866-pair
 5-scratch-combo subset):
 1. Generates & verifies `synthetic/local_transplant_all13_pairs.jsonl` (2,253 pairs) and
-   `synthetic/local_transplant_s5_pairs.jsonl` (866 verbatim subset), mirrored to Drive.
+   `synthetic/local_transplant_s5_pairs.jsonl` (866 verbatim subset) under the new output directory. Drive mirroring is opt-in.
 2. Compares `Real_2mix` (comp_gen.train, n=2,600) vs `SamePair_Full_OR` vs `Local_Transplant`
    across all 13 combos and aggregates (`ALL_13`, `S5_SCRATCH`, `NON_S8`).
-3. Exports reproducible CSV tables under `results/error_analysis/`:
+3. Exports reproducible CSV tables in the new report directory.
    - `local_transplant_pair_diversity.csv`
    - `local_transplant_extraction_qa.csv`
    - `local_transplant_combo_summary.csv`
-4. Exports crisp 13-combo visual inspection sheets under `results/error_analysis/`:
+4. Exports crisp 13-combo visual inspection sheets in the new report directory.
    - `local_transplant_gallery_typical_13.png` (median net-added per combo)
    - `local_transplant_gallery_min_net_13.png` (minimum net-added per combo)
    - `local_transplant_gallery_max_overlap_13.png` (maximum overlap ratio per combo)
@@ -51,7 +51,7 @@ from src.augment import (
     verify_local_transplant_manifest,
 )
 from src.dataset import load_data, verify_split_integrity
-from src.paths import atomic_copy, atomic_write_text, get_drive_root
+from src.paths import atomic_copy, atomic_write_text, report_directories
 
 BASIC_6_MORPH = [
     "fail_ratio",
@@ -81,7 +81,8 @@ ORDERED_13_COMBOS: tuple[str, ...] = (
     "EL+L",
     "ER+L",
 )
-assert set(ORDERED_13_COMBOS) == {f"{a}+{b}" for a, b in ALLOWED_TWO_MIX_COMBINATIONS}
+if set(ORDERED_13_COMBOS) != {f"{a}+{b}" for a, b in ALLOWED_TWO_MIX_COMBINATIONS}:
+    raise ValueError("Incomplete combo order")
 
 
 def eval_source_disjoint_auc_hosts_donors(
@@ -110,8 +111,10 @@ def eval_source_disjoint_auc_hosts_donors(
         syn_ev = df_syn[df_syn["host_id"].isin(ev_h) & df_syn["donor_id"].isin(ev_d)]
         if len(syn_tr) < 10 or len(syn_ev) < 10:
             continue
-        assert not (set(syn_tr["host_id"]) & set(syn_ev["host_id"]))
-        assert not (set(syn_tr["donor_id"]) & set(syn_ev["donor_id"]))
+        train_sources = set(syn_tr["host_id"]) | set(syn_tr["donor_id"])
+        eval_sources = set(syn_ev["host_id"]) | set(syn_ev["donor_id"])
+        if train_sources & eval_sources:
+            raise ValueError("Source leakage between discriminator train and evaluation splits")
 
         pr = rng.permutation(real_idxs)
         r_pt = int(round(0.6 * len(pr)))
@@ -245,30 +248,36 @@ def run_stage1_audit(
     ratio: float = 0.25,
     seed: int = 42,
     out_dir: Path | None = None,
-    mirror_drive: bool = True,
+    mirror_drive: bool = False,
 ) -> dict[str, Any]:
     corpus = load_data("data/raw.npz")
     cg_path = REPO_ROOT / "splits" / "comp_gen.json"
     cg = json.loads(cg_path.read_text(encoding="utf-8"))
-    verify_split_integrity(corpus, cg, split_file=cg_path)
+    verify_split_integrity(corpus, cg, split_file=cg_path, require_parent=True)
 
     # 1. Build, save, and strictly verify diversified 2,253-pair all13 & verbatim 866-pair s5 manifests
     built = build_local_transplant_manifests(corpus, cg["train_ids"], ratio=ratio, seed=seed)
+    target_dir, drive_dir = report_directories("local_transplant_audit", out_dir, mirror_drive)
     saved_syn = save_local_transplant_artifacts(
         built,
         dataset_fingerprint=corpus.dataset_fingerprint,
         split_fingerprint=cg["split_fingerprint"],
-        mirror_to_repo=True,
+        out_dir=target_dir / "synthetic",
+        mirror_to_repo=False,
     )
     v_all13 = verify_local_transplant_manifest(
-        corpus, cg, "synthetic/local_transplant_all13_pairs.jsonl", expected_subset=None
+        corpus, cg, saved_syn["local_transplant_all13_pairs"], expected_subset=None
     )
     v_s5 = verify_local_transplant_manifest(
-        corpus, cg, "synthetic/local_transplant_s5_pairs.jsonl", expected_subset="s5"
+        corpus, cg, saved_syn["local_transplant_s5_pairs"], expected_subset="s5"
     )
     # Confirm verbatim S5 subset identity
     all13_s5_slice = [r for r in v_all13["pairs"] if r["donor_class"] == "S"]
-    assert v_s5["pairs"] == all13_s5_slice, "S5 manifest must be an exact verbatim slice of All-13!"
+    if v_s5["pairs"] != all13_s5_slice:
+        raise ValueError("S5 manifest must be an exact verbatim slice of All-13")
+    if drive_dir is not None:
+        for f in saved_syn.values():
+            atomic_copy(f, drive_dir / "synthetic" / f.name)
 
     # 2. Extract real order-2 reference morphology strictly from comp_gen.train
     real_by_fc: dict[str, list[tuple[str, np.ndarray]]] = defaultdict(list)
@@ -576,10 +585,8 @@ def run_stage1_audit(
             break
         _add_edge(p, f"TopOv ({p['rec']['overlap_ratio']*100:.0f}%)")
 
-    # 7. Save all CSVs & PNGs atomically to repo and mirror to Drive
-    target_dir = out_dir or (REPO_ROOT / "results" / "error_analysis")
-    target_dir.mkdir(parents=True, exist_ok=True)
-    drive_dir = get_drive_root(create=True) / "results" / "error_analysis" if mirror_drive else None
+    # 7. Export only into fresh recheck directories.
+
 
     for fname, df in (
         ("local_transplant_pair_diversity.csv", df_div),
@@ -662,7 +669,9 @@ def main() -> None:
     parser.add_argument("--ratio", type=float, default=0.25)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out-dir", type=str, default=None)
-    parser.add_argument("--no-drive-mirror", action="store_true")
+    mirror = parser.add_mutually_exclusive_group()
+    mirror.add_argument("--mirror-drive", action="store_true", help="Copy this recheck to a fresh Drive directory")
+    mirror.add_argument("--no-drive-mirror", action="store_true", help="Keep results local (default)")
     args = parser.parse_args()
 
     out = Path(args.out_dir) if args.out_dir else None
@@ -670,7 +679,7 @@ def main() -> None:
         ratio=args.ratio,
         seed=args.seed,
         out_dir=out,
-        mirror_drive=not args.no_drive_mirror,
+        mirror_drive=args.mirror_drive,
     )
 
 

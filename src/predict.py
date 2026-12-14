@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from src import INPUT_SHAPE, LABEL_ORDER, NUM_CLASSES
+from src.archive import load_checked_checkpoint
 from src.dataset import encode, label_to_fine_class, validate_wafer
 from src.evaluate import DECODE_MODES, decode_predictions, resolve_checkpoint_thresholds, sigmoid
 from src.model import build_model
@@ -67,7 +68,7 @@ def load_checkpoint_bundle(
         if not ckpt_path.exists():
             raise FileNotFoundError(f"Checkpoint file does not exist: {ckpt_path}")
         try:
-            payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            payload = load_checked_checkpoint(ckpt_path)
         except Exception as exc:
             raise ValueError(f"Corrupted or unreadable checkpoint {ckpt_path}: {exc}") from exc
     elif isinstance(checkpoint, dict):

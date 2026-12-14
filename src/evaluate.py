@@ -22,21 +22,24 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import torch
+from scipy.special import expit
 from sklearn.metrics import average_precision_score, precision_recall_fscore_support
 
-from src import LABEL_ORDER, NUM_CLASSES
+from src import DECODE_MODES, LABEL_ORDER, NUM_CLASSES
+from src.archive import load_checked_checkpoint
 from src.augment import compute_pairs_fingerprint, load_pairs_manifest
 from src.dataset import WaferCorpus, WaferDataset, load_data, verify_split_integrity
 from src.model import build_model
 from src.paths import (
     REPO_ROOT,
-    atomic_write_text,
-    get_drive_root,
+    read_registry,
+    result_roots,
+    write_text_batch,
+    find_registered_run,
     resolve_data_path,
     resolve_registry_path,
 )
 
-DECODE_MODES = ("raw", "val_threshold", "val_threshold+constraint")
 TEST_EVAL_LOCKED_STATUSES = frozenset({"locked_for_test", "locked", "frozen"})
 
 
@@ -48,7 +51,16 @@ class TestSplitSealedError(RuntimeError):
 
 def sigmoid(logits: np.ndarray) -> np.ndarray:
     x = np.asarray(logits, dtype=np.float64)
-    return np.where(x >= 0, 1.0 / (1.0 + np.exp(-x)), np.exp(x) / (1.0 + np.exp(x))).astype(np.float32)
+    return expit(x).astype(np.float32)
+
+
+def _binary_labels(values: np.ndarray, name: str) -> np.ndarray:
+    """Metric inputs are hard labels. Soft targets belong only to training."""
+    arr = np.asarray(values)
+    if (arr.ndim != 2 or arr.shape[1] != NUM_CLASSES or arr.dtype.kind not in "fiub"
+            or not np.isin(arr, (0, 1)).all()):
+        raise ValueError(f"Expected binary [N, {NUM_CLASSES}] values for {name}")
+    return arr.astype(np.int32, copy=False)
 
 
 def compute_macro_ap(
@@ -57,9 +69,11 @@ def compute_macro_ap(
     require_valid: bool = True,
 ) -> tuple[float, int]:
     """Compute Macro-AP across classes having both positive and negative examples (SPEC v2.2 §5.1)."""
-    yt = (np.asarray(y_true) >= 0.5).astype(np.int32)
+    yt = _binary_labels(y_true, "y_true")
     sc = np.asarray(scores_or_logits, dtype=np.float64)
-    if yt.shape != sc.shape or yt.ndim != 2 or yt.shape[1] != NUM_CLASSES:
+    if not np.isfinite(sc).all():
+        raise ValueError("Nonfinite scores in compute_macro_ap")
+    if yt.shape != sc.shape:
         raise ValueError(f"Shape mismatch in compute_macro_ap: {yt.shape} vs {sc.shape}")
 
     n = yt.shape[0]
@@ -102,7 +116,9 @@ def fit_val_thresholds(
     Tie-breaking: closest to 0.5, then smaller threshold value.
     Degenerate class (zero positives or zero negatives): keep 0.5.
     """
-    yt = (np.asarray(y_val) >= 0.5).astype(np.int32)
+    yt = _binary_labels(y_val, "y_val")
+    if not len(yt) or np.shape(logits_val) != yt.shape or not np.isfinite(logits_val).all():
+        raise ValueError("Validation logits must be finite, nonempty and match y_val")
     probs = sigmoid(logits_val)
     n = yt.shape[0]
 
@@ -111,7 +127,10 @@ def fit_val_thresholds(
     if loss_key == "bce":
         w_vec = [1.0] * NUM_CLASSES
     elif pos_weight is not None:
-        w_vec = [float(x) for x in np.asarray(pos_weight).tolist()]
+        weights = np.asarray(pos_weight, dtype=np.float64)
+        if weights.shape != (NUM_CLASSES,) or not np.isfinite(weights).all() or np.any(weights < 0):
+            raise ValueError("Invalid pos_weight for validation thresholds")
+        w_vec = weights.tolist()
     else:
         w_vec = [1.0] * NUM_CLASSES
 
@@ -227,6 +246,8 @@ def decode_predictions(
     if arr.ndim != 2 or arr.shape[1] != NUM_CLASSES:
         raise ValueError(f"Expected logits shape (N, 8) or (8,), got {logits.shape}")
 
+    if not len(arr) or not np.isfinite(arr).all():
+        raise ValueError("Decoding requires nonempty finite logits")
     probs = sigmoid(arr)
     key = mode.strip().lower()
     if key in ("raw", "raw@0.5"):
@@ -236,8 +257,9 @@ def decode_predictions(
             thr = np.full((NUM_CLASSES,), 0.5, dtype=np.float32)
         else:
             thr = np.asarray(thresholds, dtype=np.float32)
-            if thr.shape != (NUM_CLASSES,):
-                raise ValueError(f"Expected 8 thresholds, got shape {thr.shape}")
+            if (thr.shape != (NUM_CLASSES,) or not np.isfinite(thr).all()
+                    or np.any((thr <= 0.0) | (thr >= 1.0))):
+                raise ValueError("Expected 8 finite thresholds strictly between zero and one")
         preds = (probs >= thr[None, :]).astype(np.int32)
         if key == "val_threshold+constraint":
             preds = np.stack(
@@ -252,9 +274,9 @@ def decode_predictions(
 
 def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, Any]:
     """Compute unified multi-label metrics (EMR overall & by order 0..4 & 3+4, Macro-F1, Per-Class)."""
-    yt = (np.asarray(y_true) >= 0.5).astype(np.int32)
-    yp = (np.asarray(y_pred) >= 0.5).astype(np.int32)
-    if yt.shape != yp.shape or yt.ndim != 2 or yt.shape[1] != NUM_CLASSES:
+    yt = _binary_labels(y_true, "y_true")
+    yp = _binary_labels(y_pred, "y_pred")
+    if yt.shape != yp.shape:
         raise ValueError(f"Shape mismatch in compute_metrics: {yt.shape} vs {yp.shape}")
 
     n_total = yt.shape[0]
@@ -354,7 +376,7 @@ def assert_test_eval_allowed(
         )
 
     try:
-        registry = json.loads(reg_path.read_text(encoding="utf-8"))
+        registry = read_registry(reg_path)
     except Exception as exc:
         raise TestSplitSealedError(
             f"Test split evaluation is sealed: failed to read registry '{reg_path}': {exc}"
@@ -390,25 +412,12 @@ def assert_test_eval_allowed(
             f"Test split evaluation only permits locked 'best.pth' checkpoints, got '{ckpt_file.name}'."
         )
 
-    drive_root = get_drive_root(create=False)
-    for reg_seed, rel_run in runs.items():
-        if ckpt_seed is not None and str(reg_seed) != ckpt_seed:
-            continue
-        rel_p = Path(rel_run)
-        if ckpt_run_id and rel_p.name != ckpt_run_id:
-            continue
-        candidates = (
-            resolve_data_path(Path("results") / rel_p),
-            drive_root / "results" / rel_p,
-            REPO_ROOT / "results" / rel_p,
-            reg_path.parent / rel_p,
-        )
-        for cand in candidates:
-            try:
-                if cand.resolve() == ckpt_run_dir:
-                    return registry
-            except OSError:
-                continue
+    if ckpt_seed is None or not ckpt_run_id:
+        raise TestSplitSealedError("Locked test checkpoint lacks seed or run_id")
+    rel_run = runs.get(ckpt_seed)
+    if rel_run and Path(rel_run).name == ckpt_run_id:
+        if any((base / rel_run).resolve() == ckpt_run_dir for base in result_roots(registry=reg_path)):
+            return registry
 
     raise TestSplitSealedError(
         f"Test split evaluation is sealed: checkpoint '{ckpt_file}' does not match any locked run "
@@ -511,6 +520,33 @@ def resolve_checkpoint_thresholds(
     return thr_arr
 
 
+def _first_locked_test(
+    directory: Path, match: dict[str, Any], split_name: str, checkpoint: Path | None,
+    exp_id: str, registry_path: str | Path | None,
+) -> bool:
+    """An exact, locked best checkpoint may publish its test split once."""
+    if (split_name != "test" or match["status"] not in {"locked", "locked_for_test"}
+            or checkpoint is None or not checkpoint.is_file() or checkpoint.resolve() != match["root"] / "best.pth"
+            or directory.resolve() != match["root"] or match["experiment_id"] != exp_id
+            or Path(match["registry_path"]).resolve() != resolve_registry_path(registry_path).resolve()):
+        return False
+    if any((directory / f).exists() for f in ("metrics_test.csv", "per_class_test.csv", "predictions.csv")):
+        return False
+    for name in ("metrics.csv", "per_class.csv"):
+        if (directory / name).is_file():
+            frame = pd.read_csv(directory / name)
+            if "split" not in frame or not frame["split"].eq("val").all():
+                return False
+    return True
+
+
+def _check_export_directory(directory: Path, registry_path: str | Path | None) -> None:
+    if find_registered_run(directory, extra_registry_path=registry_path):
+        raise FileExistsError(f"Refusing to overwrite registered run or descendant '{directory}'")
+    if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
+        raise FileExistsError(f"Evaluation export requires a fresh, empty directory: '{directory}'")
+
+
 def evaluate_from_logits(
     logits: np.ndarray,
     y_true: np.ndarray,
@@ -521,8 +557,30 @@ def evaluate_from_logits(
     run_dir: Path | None = None,
     save_outputs: bool = True,
     require_valid: bool = True,
+    *,
+    registry_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Compute metrics across all 3 decode modes and atomically persist CSV artifacts from precomputed logits."""
+    """Evaluate precomputed logits without permission to publish into a registered run."""
+    return _evaluate_from_logits(
+        logits=logits, y_true=y_true, sample_ids=sample_ids, thresholds=thresholds, exp_id=exp_id,
+        split_name=split_name, run_dir=run_dir, save_outputs=save_outputs, require_valid=require_valid,
+        registry_path=registry_path, source_checkpoint=None,
+    )
+
+
+def _evaluate_from_logits(
+    *, logits: np.ndarray, y_true: np.ndarray, sample_ids: list[str], thresholds: list[float] | np.ndarray,
+    exp_id: str, split_name: str, run_dir: Path | None, save_outputs: bool, require_valid: bool,
+    registry_path: str | Path | None, source_checkpoint: Path | None,
+) -> dict[str, Any]:
+    """Only evaluate_checkpoint may provide the source for an authorized first test write."""
+    if split_name not in {"val", "test"}:
+        raise ValueError(f"Unsupported evaluation split: {split_name!r}")
+    if (logits.shape != (len(sample_ids), NUM_CLASSES) or y_true.shape != logits.shape
+            or not np.isfinite(logits).all() or not np.isin(y_true, [0, 1]).all()
+            or not all(isinstance(s, str) and s.strip() for s in sample_ids)
+            or len(sample_ids) != len(set(sample_ids))):
+        raise ValueError("Invalid logits, labels or sample IDs for evaluation")
     probs = sigmoid(logits)
     macro_ap, valid_ap_classes = compute_macro_ap(y_true, logits, require_valid=require_valid)
 
@@ -564,19 +622,25 @@ def evaluate_from_logits(
         suffix = "" if split_name == "test" else f"_{split_name}"
         df_m = pd.DataFrame(metrics_rows)
         df_pc = pd.DataFrame(per_class_rows)
-        atomic_write_text(run_dir / f"metrics_{split_name}.csv", df_m.to_csv(index=False))
-        atomic_write_text(run_dir / f"per_class_{split_name}.csv", df_pc.to_csv(index=False))
-
-        # Keep combined metrics.csv & per_class.csv atomically updated across val/test
+        match = find_registered_run(run_dir, extra_registry_path=registry_path)
+        if match and not _first_locked_test(run_dir, match, split_name, source_checkpoint, exp_id, registry_path):
+            raise FileExistsError(f"Refusing to overwrite registered run '{run_dir}'")
+        files = {
+            run_dir / f"metrics_{split_name}.csv": df_m.to_csv(index=False),
+            run_dir / f"per_class_{split_name}.csv": df_pc.to_csv(index=False),
+        }
         for base_name, new_df in (("metrics.csv", df_m), ("per_class.csv", df_pc)):
             combined_path = run_dir / base_name
             if combined_path.exists():
                 old_df = pd.read_csv(io.StringIO(combined_path.read_text(encoding="utf-8")))
+                if (set(old_df) != set(new_df) or not old_df["experiment"].eq(exp_id).all()
+                        or not old_df["split"].isin(["val", "test"]).all()):
+                    raise ValueError(f"Inconsistent evaluation archive: {combined_path}")
                 old_df = old_df[old_df["split"] != split_name]
                 merged_df = pd.concat([old_df, new_df], ignore_index=True)
             else:
                 merged_df = new_df
-            atomic_write_text(combined_path, merged_df.to_csv(index=False))
+            files[combined_path] = merged_df.to_csv(index=False)
 
         pred_records: list[dict[str, Any]] = []
         for i, sid in enumerate(sample_ids):
@@ -590,7 +654,8 @@ def evaluate_from_logits(
             for mode in DECODE_MODES:
                 row[f"pred_{mode}"] = json.dumps([int(v) for v in decoded_by_mode[mode][i].tolist()])
             pred_records.append(row)
-        atomic_write_text(run_dir / f"predictions{suffix}.csv", pd.DataFrame(pred_records).to_csv(index=False))
+        files[run_dir / f"predictions{suffix}.csv"] = pd.DataFrame(pred_records).to_csv(index=False)
+        write_text_batch(files)
 
     return {
         "experiment_id": exp_id,
@@ -609,17 +674,51 @@ def evaluate_checkpoint(
     corpus: WaferCorpus | None = None,
     batch_size: int = 256,
     device: str | None = None,
-    save_outputs: bool = True,
+    save_outputs: bool | None = None,
     registry_path: str | Path | None = None,
     require_valid: bool = True,
+    output_dir: str | Path | None = None,
+    overwrite_registered: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate a saved `best.pth` checkpoint across all 3 mandatory decode modes (SPEC v2.2 §5.2)."""
+    """Evaluate a saved `best.pth` checkpoint across all 3 mandatory decode modes (SPEC v2.2 §5.2).
+
+    Use a new, empty output directory for independent re-evaluation. Existing
+    registered archives are immutable, including snapshots and storage mirrors.
+    """
+    if split_name not in {"val", "test"}:
+        raise ValueError(f"Unsupported evaluation split: {split_name!r}")
+    if overwrite_registered:
+        raise ValueError("overwrite_registered is disabled. Use a fresh output_dir instead.")
     ckpt_file = resolve_data_path(checkpoint_path)
     run_dir = ckpt_file.parent
-    ckpt = torch.load(ckpt_file, map_location="cpu", weights_only=False)
+    ckpt = load_checked_checkpoint(ckpt_file, registry_path)
 
     if split_name == "test":
         assert_test_eval_allowed(ckpt_file, ckpt, registry_path=registry_path)
+
+    reg_match = find_registered_run(run_dir, extra_registry_path=registry_path)
+    target_out_dir = Path(output_dir) if output_dir is not None else run_dir
+    effective_save = save_outputs is not False
+    if output_dir is not None:
+        if effective_save:
+            _check_export_directory(target_out_dir, registry_path)
+    elif reg_match and not _first_locked_test(
+        run_dir, reg_match, split_name, ckpt_file, ckpt["experiment_id"], registry_path
+    ):
+        if save_outputs is True:
+            raise FileExistsError(
+                f"Refusing to overwrite evaluation artifacts in protected registered run '{run_dir}'. "
+                "Use --read-only or a fresh --output-dir."
+            )
+        effective_save = False
+    elif (run_dir / "metadata.json").exists() and effective_save:
+        meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
+        for key in ("experiment_id", "run_id", "seed", "dataset_fingerprint", "split_fingerprint", "best_step"):
+            if meta.get(key) != ckpt.get(key):
+                raise ValueError(f"{key} mismatch between metadata and checkpoint in '{run_dir}'")
+        # Existing unregistered validation archives (including proxy runs) also default to read-only.
+        if save_outputs is None and split_name == "val" and (run_dir / "metrics_val.csv").exists():
+            effective_save = False
 
     arch = ckpt["arch"]
     exp_id = ckpt["experiment_id"]
@@ -637,6 +736,7 @@ def evaluate_checkpoint(
         split_file=split_file,
         experiment_id=exp_id,
         augmentation=cfg.get("augmentation"),
+        require_parent=True,
     )
 
     # Strictly match checkpoint's provenance fingerprints against current dataset & split
@@ -656,7 +756,9 @@ def evaluate_checkpoint(
         )
 
     ckpt_pairs_fp = ckpt.get("pairs_fingerprint")
-    if ckpt_pairs_fp and cfg.get("pairs_path"):
+    if bool(ckpt_pairs_fp) != bool(cfg.get("pairs_path")):
+        raise ValueError("Checkpoint pairs_fingerprint and configured pairs_path must be present together")
+    if ckpt_pairs_fp:
         cur_pairs_fp = compute_pairs_fingerprint(load_pairs_manifest(cfg["pairs_path"]))
         if cur_pairs_fp != str(ckpt_pairs_fp):
             raise ValueError(
@@ -682,17 +784,23 @@ def evaluate_checkpoint(
 
     eval_ds = WaferDataset.from_split(corpus, split_data[id_key])
     logits, y_true, sample_ids = infer_split_logits(model, eval_ds, batch_size=batch_size, device=dev)
-    return evaluate_from_logits(
+    if effective_save and output_dir is not None:
+        _check_export_directory(target_out_dir, registry_path)
+    evaluation = dict(
         logits=logits,
         y_true=y_true,
         sample_ids=sample_ids,
         thresholds=thresholds,
         exp_id=exp_id,
         split_name=split_name,
-        run_dir=run_dir,
-        save_outputs=save_outputs,
+        run_dir=target_out_dir,
+        save_outputs=effective_save,
         require_valid=require_valid,
+        registry_path=registry_path,
     )
+    if effective_save and reg_match and output_dir is None:
+        return _evaluate_from_logits(**evaluation, source_checkpoint=ckpt_file)
+    return evaluate_from_logits(**evaluation)
 
 
 def main() -> None:
@@ -701,13 +809,18 @@ def main() -> None:
     parser.add_argument("--split", type=str, default="val", choices=["val", "test"])
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--registry", type=str, default=None, help="Optional path to locked frozen_registry.json")
+    parser.add_argument("--output-dir", type=str, default=None, help="Optional separate directory to save evaluation CSVs")
+    parser.add_argument("--read-only", action="store_true", help="Do not write CSV outputs (default for protected registered runs)")
     args = parser.parse_args()
 
+    save_opt: bool | None = False if args.read_only else None
     res = evaluate_checkpoint(
         args.checkpoint,
         split_name=args.split,
         batch_size=args.batch_size,
+        save_outputs=save_opt,
         registry_path=args.registry,
+        output_dir=args.output_dir,
     )
     raw_m = res["modes"]["raw"]
     thr_m = res["modes"]["val_threshold"]

@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import math
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from scipy.ndimage import (
 from src import LABEL_ORDER, NUM_CLASSES, WAFER_SHAPE
 from src.dataset import (
     WaferCorpus,
+    compute_split_fingerprint,
     encode,
     hash_wafer,
     label_to_fine_class,
@@ -37,7 +39,10 @@ from src.dataset import (
     validate_wafer,
     verify_split_integrity,
 )
-from src.paths import REPO_ROOT, atomic_copy, atomic_write_text, get_drive_root, resolve_data_path
+from src.paths import (
+    REPO_ROOT, atomic_copy, atomic_write_text, find_registered_run,
+    get_drive_root, resolve_data_path, rollback_files,
+)
 
 ALLOWED_SINGLE_SOURCES = ("C", "D", "EL", "ER", "L", "S")
 FORBIDDEN_PAIRS = frozenset({frozenset({"C", "D"}), frozenset({"EL", "ER"})})
@@ -51,7 +56,8 @@ ALLOWED_TWO_MIX_COMBINATIONS: tuple[tuple[str, str], ...] = tuple(
     and frozenset({LABEL_ORDER[i], LABEL_ORDER[j]}) not in FORBIDDEN_PAIRS
 )
 # Sanity check: C(6,2) - 2 = 13 valid two-mixed classes
-assert len(ALLOWED_TWO_MIX_COMBINATIONS) == 13
+if len(ALLOWED_TWO_MIX_COMBINATIONS) != 13:
+    raise ValueError("Expected 13 allowed two-defect combinations")
 
 # Fixed host-donor role map for 13-combo local foreground transplantation (`L` always host, `S` always donor)
 LOCAL_TRANSPLANT_ROLE_MAP: dict[str, tuple[str, str]] = {
@@ -69,7 +75,8 @@ LOCAL_TRANSPLANT_ROLE_MAP: dict[str, tuple[str, str]] = {
     "EL+L": ("L", "EL"),
     "ER+L": ("L", "ER"),
 }
-assert set(LOCAL_TRANSPLANT_ROLE_MAP.keys()) == {f"{a}+{b}" for a, b in ALLOWED_TWO_MIX_COMBINATIONS}
+if set(LOCAL_TRANSPLANT_ROLE_MAP) != {f"{a}+{b}" for a, b in ALLOWED_TWO_MIX_COMBINATIONS}:
+    raise ValueError("Local transplant role map must cover all allowed pairs")
 LOCAL_TRANSPLANT_SCRATCH_COMBOS: tuple[str, ...] = ("C+S", "D+S", "EL+S", "ER+S", "L+S")
 
 _STRUCT4 = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=int)
@@ -206,7 +213,8 @@ def make_paired_b2_b3(
         "a_occluded_by_b": bool(np.all((a == 2) <= (b == 2))),
         "b_occluded_by_a": bool(np.all((b == 2) <= (a == 2))),
     }
-    assert np.array_equal(y_b2, y_b3)
+    if not np.array_equal(y_b2, y_b3):
+        raise ValueError("Hard union targets disagree")
     return out_b2, out_b3, y_b2, meta
 
 
@@ -278,7 +286,9 @@ def build_pairs(
         for mh in common_masks:
             la = buckets_a[mh]
             lb = buckets_b[mh]
-            # Sample shuffled cartesian pairs within matching valid mask
+            # Frozen legacy B2/B3 sampling implementation (kept verbatim for exact reproduction of
+            # `synthetic/pairs.jsonl`, where `ib_perm[:12]` reused at most 12 class_b donors per combo).
+            # For diversified 1-to-1 donor pairing in new studies, use `build_local_transplant_manifests()`.
             ia_perm = rng.permutation(la)
             ib_perm = rng.permutation(lb)
             for ia in ia_perm:
@@ -307,7 +317,8 @@ def build_pairs(
                     break
                 sid_a = corpus.sample_ids[ia]
                 sid_b = corpus.sample_ids[ib]
-                assert sid_a in train_id_set and sid_b in train_id_set
+                if not (sid_a in train_id_set and sid_b in train_id_set):
+                    raise ValueError("Source outside approved training IDs")
                 pair_key = (sid_a, sid_b) if sid_a < sid_b else (sid_b, sid_a)
                 if pair_key in used_source_pairs:
                     continue
@@ -572,14 +583,17 @@ def verify_synthetic_pool(
 
     if syn_wafers.ndim != 3 or syn_wafers.shape[1:] != WAFER_SHAPE:
         raise ValueError(f"Invalid synthetic wafers shape {syn_wafers.shape}; expected (N, 52, 52)")
-    if np.any((syn_wafers < 0) | (syn_wafers > 2)):
+    if syn_wafers.dtype.kind not in "iu" or np.any((syn_wafers < 0) | (syn_wafers > 2)):
         raise ValueError("Synthetic wafers contain illegal values outside {0, 1, 2}")
     if not np.all((syn_wafers != 0).any(axis=(1, 2))):
         raise ValueError("Synthetic pool contains wafer(s) with empty valid region")
     if not np.all((syn_wafers == 2).any(axis=(1, 2))):
         raise ValueError("Synthetic pool contains wafer(s) with zero failed dies")
 
-    expected_y = np.array([r["label"] for r in pairs], dtype=np.float32)
+    expected_y = np.asarray([r["label"] for r in pairs])
+    if (syn_y.dtype.kind not in "fiub" or not np.isin(syn_y, [0, 1]).all()
+            or expected_y.shape != (len(pairs), NUM_CLASSES) or not np.isin(expected_y, [0, 1]).all()):
+        raise ValueError("Synthetic union labels must be strictly binary")
     if syn_y.shape != expected_y.shape:
         raise ValueError(f"Synthetic label shape mismatch: {syn_y.shape} vs {expected_y.shape}")
     if not np.array_equal(syn_y >= 0.5, expected_y >= 0.5):
@@ -712,18 +726,61 @@ def verify_synthetic_pool(
     }
 
 
+def load_verified_union_pool(
+    corpus: WaferCorpus, split_data: dict[str, Any], syn_file: Path, pairs_rel: str | Path,
+    augmentation: str, expected_max_area: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, list[str], dict[str, Any]]:
+    """Read hard-label union pools for both training and domain-shift analysis."""
+    with np.load(syn_file, allow_pickle=False) as sz:
+        wafers, labels = sz["wafers"], sz["y"]
+        ids = [str(s) for s in sz["pair_ids"].tolist()]
+        meta = {key: str(sz[key].item())
+                for key in ("variant", "dataset_fingerprint", "split_fingerprint", "pairs_fingerprint")
+                if key in sz}
+    checks = verify_synthetic_pool(
+        corpus, split_data, wafers, labels, ids, pairs_rel, augmentation,
+        expected_max_area=expected_max_area, npz_meta=meta,
+    )
+    return wafers.astype(np.uint8, copy=False), labels.astype(np.float32, copy=False), ids, checks
+
+
+def _assert_no_existing_artifacts(paths: list[Path], *, overwrite: bool, label: str) -> None:
+    """Fail fast before writing if any target artifact already exists and `overwrite=False`."""
+    for directory in {p.parent for p in paths}:
+        if find_registered_run(directory):
+            raise FileExistsError(f"Refusing to overwrite a registered run with {label}: {directory}")
+    if overwrite:
+        return
+    existing = [str(p) for p in paths if p.exists() or p.is_symlink()]
+    if existing:
+        raise FileExistsError(
+            f"Refusing to overwrite existing frozen {label} artifact(s): {existing}. "
+            "Specify an independent --out-dir / --split-out-dir or pass overwrite=True explicitly."
+        )
+
+
 def save_synthetic_artifacts(
     result: dict[str, Any],
     out_dir: Path | None = None,
     dataset_fingerprint: str | None = None,
     split_fingerprint: str | None = None,
     mirror_to_repo: bool | None = None,
+    *,
+    overwrite: bool = False,
 ) -> dict[str, Path]:
     """Save `pairs.jsonl`, `qa_summary.json`, `B2.npz`, and `B3.npz` to Drive (and manifest to repo)."""
     drive_syn = (out_dir or (get_drive_root(create=True) / "synthetic"))
-    drive_syn.mkdir(parents=True, exist_ok=True)
     should_mirror = (out_dir is None) if mirror_to_repo is None else mirror_to_repo
     repo_syn = REPO_ROOT / "synthetic"
+
+    pairs_drive = drive_syn / "pairs.jsonl"
+    qa_drive = drive_syn / "qa_summary.json"
+    targets = [pairs_drive, qa_drive, drive_syn / "B2.npz", drive_syn / "B3.npz"]
+    if should_mirror and drive_syn.resolve() != repo_syn.resolve():
+        targets.extend([repo_syn / "pairs.jsonl", repo_syn / "qa_summary.json"])
+    _assert_no_existing_artifacts(targets, overwrite=overwrite, label="B2/B3 union synthetic")
+
+    drive_syn.mkdir(parents=True, exist_ok=True)
 
     pairs_fp = compute_pairs_fingerprint(result["pairs"])
     qa_doc = dict(result["qa_summary"])
@@ -736,32 +793,30 @@ def save_synthetic_artifacts(
     jsonl_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in result["pairs"]) + "\n"
     qa_text = json.dumps(qa_doc, indent=2, ensure_ascii=False)
 
-    pairs_drive = drive_syn / "pairs.jsonl"
-    qa_drive = drive_syn / "qa_summary.json"
-    atomic_write_text(pairs_drive, jsonl_text)
-    atomic_write_text(qa_drive, qa_text)
+    with rollback_files(targets):
+        atomic_write_text(pairs_drive, jsonl_text)
+        atomic_write_text(qa_drive, qa_text)
 
-    if should_mirror and drive_syn.resolve() != repo_syn.resolve():
-        repo_syn.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(repo_syn / "pairs.jsonl", jsonl_text)
-        atomic_write_text(repo_syn / "qa_summary.json", qa_text)
+        if should_mirror and drive_syn.resolve() != repo_syn.resolve():
+            repo_syn.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(repo_syn / "pairs.jsonl", jsonl_text)
+            atomic_write_text(repo_syn / "qa_summary.json", qa_text)
 
-    pair_ids_arr = np.array(result["pair_ids"])
-    for variant, name, arr in (("B2", "B2.npz", result["b2_wafers"]), ("B3", "B3.npz", result["b3_wafers"])):
-        dst = drive_syn / name
-        tmp = drive_syn / f".tmp_{name}"
-        extra: dict[str, Any] = {
-            "variant": np.array(variant),
-            "pairs_fingerprint": np.array(pairs_fp),
-        }
-        if dataset_fingerprint:
-            extra["dataset_fingerprint"] = np.array(dataset_fingerprint)
-        if split_fingerprint:
-            extra["split_fingerprint"] = np.array(split_fingerprint)
-        np.savez_compressed(tmp, wafers=arr, y=result["y"], pair_ids=pair_ids_arr, **extra)
-        actual_tmp = tmp if tmp.exists() else Path(str(tmp) + ".npz")
-        atomic_copy(actual_tmp, dst)
-        actual_tmp.unlink(missing_ok=True)
+        pair_ids_arr = np.array(result["pair_ids"])
+        for variant, name, arr in (("B2", "B2.npz", result["b2_wafers"]), ("B3", "B3.npz", result["b3_wafers"])):
+            dst = drive_syn / name
+            extra: dict[str, Any] = {
+                "variant": np.array(variant),
+                "pairs_fingerprint": np.array(pairs_fp),
+            }
+            if dataset_fingerprint:
+                extra["dataset_fingerprint"] = np.array(dataset_fingerprint)
+            if split_fingerprint:
+                extra["split_fingerprint"] = np.array(split_fingerprint)
+            with tempfile.TemporaryDirectory(prefix="wafer-pool-") as temp:
+                tmp = Path(temp) / name
+                np.savez_compressed(tmp, wafers=arr, y=result["y"], pair_ids=pair_ids_arr, **extra)
+                atomic_copy(tmp, dst)
 
     return {
         "pairs_jsonl": pairs_drive,
@@ -878,7 +933,8 @@ def build_soft_mix_manifest(
         ib = int(b_idxs[int(pos_b)])
         sid_a = corpus.sample_ids[ia]
         sid_b = corpus.sample_ids[ib]
-        assert sid_a in train_id_set and sid_b in train_id_set
+        if not (sid_a in train_id_set and sid_b in train_id_set):
+            raise ValueError("Source outside approved training IDs")
 
         pair_key = (sid_a, sid_b) if sid_a < sid_b else (sid_b, sid_a)
         if pair_key in used_pairs:
@@ -1098,6 +1154,12 @@ def verify_soft_mix_manifest(
     }
 
 
+_SOFT_OUTPUT_NAMES = {
+    "mixup": ("b4_mixup_pairs.jsonl", "b4_qa_summary.json"),
+    "cutmix": ("b5_cutmix_pairs.jsonl", "b5_qa_summary.json"),
+}
+
+
 def save_soft_mix_artifacts(
     result: dict[str, Any],
     mode: str,
@@ -1105,20 +1167,27 @@ def save_soft_mix_artifacts(
     dataset_fingerprint: str | None = None,
     split_fingerprint: str | None = None,
     mirror_to_repo: bool | None = None,
+    *,
+    overwrite: bool = False,
 ) -> dict[str, Path]:
     """Save offline B4/B5 manifest JSONL & QA summary to Drive and mirror lightweight manifests to repo."""
     mode_key = mode.strip().lower()
-    if mode_key == "mixup":
-        pairs_name, qa_name = "b4_mixup_pairs.jsonl", "b4_qa_summary.json"
-    elif mode_key == "cutmix":
-        pairs_name, qa_name = "b5_cutmix_pairs.jsonl", "b5_qa_summary.json"
-    else:
+    if mode_key not in _SOFT_OUTPUT_NAMES:
         raise ValueError(f"Unsupported soft-mix mode '{mode}'")
+    pairs_name, qa_name = _SOFT_OUTPUT_NAMES[mode_key]
 
     drive_syn = out_dir or (get_drive_root(create=True) / "synthetic")
-    drive_syn.mkdir(parents=True, exist_ok=True)
     should_mirror = (out_dir is None) if mirror_to_repo is None else mirror_to_repo
     repo_syn = REPO_ROOT / "synthetic"
+
+    pairs_drive = drive_syn / pairs_name
+    qa_drive = drive_syn / qa_name
+    targets = [pairs_drive, qa_drive]
+    if should_mirror and drive_syn.resolve() != repo_syn.resolve():
+        targets.extend([repo_syn / pairs_name, repo_syn / qa_name])
+    _assert_no_existing_artifacts(targets, overwrite=overwrite, label=f"{mode_key} soft-mix")
+
+    drive_syn.mkdir(parents=True, exist_ok=True)
 
     qa_doc = dict(result["qa_summary"])
     if dataset_fingerprint:
@@ -1131,13 +1200,14 @@ def save_soft_mix_artifacts(
 
     pairs_drive = drive_syn / pairs_name
     qa_drive = drive_syn / qa_name
-    atomic_write_text(pairs_drive, jsonl_text)
-    atomic_write_text(qa_drive, qa_text)
+    with rollback_files(targets):
+        atomic_write_text(pairs_drive, jsonl_text)
+        atomic_write_text(qa_drive, qa_text)
 
-    if should_mirror and drive_syn.resolve() != repo_syn.resolve():
-        repo_syn.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(repo_syn / pairs_name, jsonl_text)
-        atomic_write_text(repo_syn / qa_name, qa_text)
+        if should_mirror and drive_syn.resolve() != repo_syn.resolve():
+            repo_syn.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(repo_syn / pairs_name, jsonl_text)
+            atomic_write_text(repo_syn / qa_name, qa_text)
 
     return {
         "pairs_jsonl": pairs_drive,
@@ -1191,7 +1261,8 @@ def build_real_resample_manifest(
         cursor_by_fc[fc] = c + 1
 
         sid = corpus.sample_ids[idx]
-        assert sid in train_id_set
+        if not (sid in train_id_set):
+            raise ValueError("Source outside approved training IDs")
         rep_idx = seen_counts_in_slots[sid]
         seen_counts_in_slots[sid] = rep_idx + 1
 
@@ -1301,12 +1372,22 @@ def save_real_resample_artifacts(
     split_fingerprint: str | None = None,
     b2_pairs_fingerprint: str | None = None,
     mirror_to_repo: bool | None = None,
+    *,
+    overwrite: bool = False,
 ) -> dict[str, Path]:
     """Save `b2_real_resample_pairs.jsonl` & QA summary to Drive and mirror to repo `synthetic/`."""
     drive_syn = out_dir or (get_drive_root(create=True) / "synthetic")
-    drive_syn.mkdir(parents=True, exist_ok=True)
     should_mirror = (out_dir is None) if mirror_to_repo is None else mirror_to_repo
     repo_syn = REPO_ROOT / "synthetic"
+
+    pairs_drive = drive_syn / "b2_real_resample_pairs.jsonl"
+    qa_drive = drive_syn / "b2_real_resample_qa_summary.json"
+    targets = [pairs_drive, qa_drive]
+    if should_mirror and drive_syn.resolve() != repo_syn.resolve():
+        targets.extend([repo_syn / "b2_real_resample_pairs.jsonl", repo_syn / "b2_real_resample_qa_summary.json"])
+    _assert_no_existing_artifacts(targets, overwrite=overwrite, label="real_resample")
+
+    drive_syn.mkdir(parents=True, exist_ok=True)
 
     qa_doc = dict(result["qa_summary"])
     if dataset_fingerprint:
@@ -1321,13 +1402,14 @@ def save_real_resample_artifacts(
 
     pairs_drive = drive_syn / "b2_real_resample_pairs.jsonl"
     qa_drive = drive_syn / "b2_real_resample_qa_summary.json"
-    atomic_write_text(pairs_drive, jsonl_text)
-    atomic_write_text(qa_drive, qa_text)
+    with rollback_files(targets):
+        atomic_write_text(pairs_drive, jsonl_text)
+        atomic_write_text(qa_drive, qa_text)
 
-    if should_mirror and drive_syn.resolve() != repo_syn.resolve():
-        repo_syn.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(repo_syn / "b2_real_resample_pairs.jsonl", jsonl_text)
-        atomic_write_text(repo_syn / "b2_real_resample_qa_summary.json", qa_text)
+        if should_mirror and drive_syn.resolve() != repo_syn.resolve():
+            repo_syn.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(repo_syn / "b2_real_resample_pairs.jsonl", jsonl_text)
+            atomic_write_text(repo_syn / "b2_real_resample_qa_summary.json", qa_text)
 
     return {"pairs_jsonl": pairs_drive, "qa_json": qa_drive}
 
@@ -1457,8 +1539,6 @@ def build_proxy_ls_split_and_manifest(
     - Builds `target_pairs` strictly mask-matched `(L_host, S_donor)` pairs using unique L and unique S
       sources from `proxy_ls.train_ids`, storing exact equal-count `local_added_coords` and `random_added_coords`.
     """
-    from src.dataset import compute_split_fingerprint
-
     rng = np.random.default_rng(seed)
     held_out_fc = "L+S"
 
@@ -1739,30 +1819,60 @@ def save_proxy_ls_artifacts(
     split_out_dir: Path | None = None,
     syn_out_dir: Path | None = None,
     mirror_to_repo: bool | None = None,
+    *,
+    overwrite: bool = False,
+    parent_dir: Path | None = None,
+    corpus: WaferCorpus | None = None,
 ) -> dict[str, Path]:
     """Save `splits/proxy_ls.json`, `synthetic/proxy_ls_pairs.jsonl`, and `synthetic/proxy_ls_qa_summary.json`."""
     s_dir = split_out_dir or (REPO_ROOT / "splits")
-    s_dir.mkdir(parents=True, exist_ok=True)
     split_dst = s_dir / "proxy_ls.json"
-    atomic_write_text(split_dst, json.dumps(result["split"], indent=2, ensure_ascii=False))
 
     drive_syn = syn_out_dir or (get_drive_root(create=True) / "synthetic")
-    drive_syn.mkdir(parents=True, exist_ok=True)
     should_mirror = (syn_out_dir is None) if mirror_to_repo is None else mirror_to_repo
     repo_syn = REPO_ROOT / "synthetic"
 
-    jsonl_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in result["pairs"]) + "\n"
-    qa_text = json.dumps(result["qa_summary"], indent=2, ensure_ascii=False)
-
     pairs_drive = drive_syn / "proxy_ls_pairs.jsonl"
     qa_drive = drive_syn / "proxy_ls_qa_summary.json"
-    atomic_write_text(pairs_drive, jsonl_text)
-    atomic_write_text(qa_drive, qa_text)
-
+    targets = [split_dst, pairs_drive, qa_drive]
     if should_mirror and drive_syn.resolve() != repo_syn.resolve():
-        repo_syn.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(repo_syn / "proxy_ls_pairs.jsonl", jsonl_text)
-        atomic_write_text(repo_syn / "proxy_ls_qa_summary.json", qa_text)
+        targets.extend([repo_syn / "proxy_ls_pairs.jsonl", repo_syn / "proxy_ls_qa_summary.json"])
+    _assert_no_existing_artifacts(targets, overwrite=overwrite, label="proxy_ls")
+
+    # Standalone exports must carry the exact parent chain. Never overwrite unrelated parents.
+    copies: dict[Path, Path] = {}
+    child = result["split"]
+    for name in ("comp_gen", "standard"):
+        dst = s_dir / f"{name}.json"
+        src = dst if dst.exists() else (parent_dir or s_dir) / dst.name
+        if not src.is_file():
+            raise FileNotFoundError(f"Parent split '{src}' is required to export proxy_ls")
+        parent = json.loads(src.read_text(encoding="utf-8"))
+        if (parent.get("split_name") != name or parent.get("dataset_fingerprint") != child["dataset_fingerprint"]
+                or compute_split_fingerprint(parent) != parent.get("split_fingerprint")
+                or parent["split_fingerprint"] != child.get("parent_split_fingerprint")):
+            raise ValueError(f"Parent split fingerprint or role mismatch in '{src}'")
+        if not dst.exists():
+            copies[dst] = src
+        child = parent
+    if result["split"]["split_fingerprint"] != compute_split_fingerprint(result["split"]):
+        raise ValueError("Invalid proxy_ls split fingerprint")
+    if compute_pairs_fingerprint(result["pairs"]) != result["qa_summary"]["pairs_fingerprint"]:
+        raise ValueError("Invalid proxy_ls pair fingerprint")
+
+    jsonl_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in result["pairs"]) + "\n"
+    qa_text = json.dumps(result["qa_summary"], indent=2, ensure_ascii=False)
+    with rollback_files([*targets, *copies]):
+        for dst, src in copies.items():
+            atomic_copy(src, dst)
+        if corpus is not None:
+            verify_split_integrity(corpus, result["split"], split_file=split_dst, require_parent=True)
+        atomic_write_text(split_dst, json.dumps(result["split"], indent=2, ensure_ascii=False))
+        atomic_write_text(pairs_drive, jsonl_text)
+        atomic_write_text(qa_drive, qa_text)
+        if should_mirror and drive_syn.resolve() != repo_syn.resolve():
+            atomic_write_text(repo_syn / "proxy_ls_pairs.jsonl", jsonl_text)
+            atomic_write_text(repo_syn / "proxy_ls_qa_summary.json", qa_text)
 
     return {
         "split_json": split_dst,
@@ -2395,7 +2505,8 @@ def build_local_transplant_manifests(
                         break
                     sid_h = corpus.sample_ids[ih]
                     sid_d = corpus.sample_ids[idn]
-                    assert sid_h in train_id_set and sid_d in train_id_set
+                    if not (sid_h in train_id_set and sid_d in train_id_set):
+                        raise ValueError("Source outside approved training IDs")
                     if not allow_combo_reuse and (sid_h in combo_used_hosts or sid_d in combo_used_donors):
                         continue
                     pair_key = (sid_h, sid_d) if sid_h < sid_d else (sid_d, sid_h)
@@ -2675,39 +2786,50 @@ def save_local_transplant_artifacts(
     dataset_fingerprint: str | None = None,
     split_fingerprint: str | None = None,
     mirror_to_repo: bool | None = None,
+    *,
+    overwrite: bool = False,
 ) -> dict[str, Path]:
     """Save `local_transplant_all13` and verbatim `local_transplant_s5` manifests & QA summaries to Drive/repo."""
     drive_syn = out_dir or (get_drive_root(create=True) / "synthetic")
-    drive_syn.mkdir(parents=True, exist_ok=True)
     should_mirror = (out_dir is None) if mirror_to_repo is None else mirror_to_repo
     repo_syn = REPO_ROOT / "synthetic"
 
-    saved: dict[str, Path] = {}
-    for key_prefix, pairs_key, qa_key in (
-        ("local_transplant_all13", "pairs_all13", "qa_all13"),
-        ("local_transplant_s5", "pairs_s5", "qa_s5"),
-    ):
-        qa_doc = dict(result[qa_key])
-        if dataset_fingerprint:
-            qa_doc["dataset_fingerprint"] = dataset_fingerprint
-        if split_fingerprint:
-            qa_doc["split_fingerprint"] = split_fingerprint
-
-        jsonl_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in result[pairs_key]) + "\n"
-        qa_text = json.dumps(qa_doc, indent=2, ensure_ascii=False)
-
-        pairs_name = f"{key_prefix}_pairs.jsonl"
-        qa_name = f"{key_prefix}_qa_summary.json"
-        p_dst = drive_syn / pairs_name
-        q_dst = drive_syn / qa_name
-        atomic_write_text(p_dst, jsonl_text)
-        atomic_write_text(q_dst, qa_text)
+    targets: list[Path] = []
+    for key_prefix in ("local_transplant_all13", "local_transplant_s5"):
+        targets.extend([drive_syn / f"{key_prefix}_pairs.jsonl", drive_syn / f"{key_prefix}_qa_summary.json"])
         if should_mirror and drive_syn.resolve() != repo_syn.resolve():
-            repo_syn.mkdir(parents=True, exist_ok=True)
-            atomic_write_text(repo_syn / pairs_name, jsonl_text)
-            atomic_write_text(repo_syn / qa_name, qa_text)
-        saved[f"{key_prefix}_pairs"] = p_dst
-        saved[f"{key_prefix}_qa"] = q_dst
+            targets.extend([repo_syn / f"{key_prefix}_pairs.jsonl", repo_syn / f"{key_prefix}_qa_summary.json"])
+    _assert_no_existing_artifacts(targets, overwrite=overwrite, label="local_transplant")
+
+    drive_syn.mkdir(parents=True, exist_ok=True)
+
+    saved: dict[str, Path] = {}
+    with rollback_files(targets):
+        for key_prefix, pairs_key, qa_key in (
+            ("local_transplant_all13", "pairs_all13", "qa_all13"),
+            ("local_transplant_s5", "pairs_s5", "qa_s5"),
+        ):
+            qa_doc = dict(result[qa_key])
+            if dataset_fingerprint:
+                qa_doc["dataset_fingerprint"] = dataset_fingerprint
+            if split_fingerprint:
+                qa_doc["split_fingerprint"] = split_fingerprint
+
+            jsonl_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in result[pairs_key]) + "\n"
+            qa_text = json.dumps(qa_doc, indent=2, ensure_ascii=False)
+
+            pairs_name = f"{key_prefix}_pairs.jsonl"
+            qa_name = f"{key_prefix}_qa_summary.json"
+            p_dst = drive_syn / pairs_name
+            q_dst = drive_syn / qa_name
+            atomic_write_text(p_dst, jsonl_text)
+            atomic_write_text(q_dst, qa_text)
+            if should_mirror and drive_syn.resolve() != repo_syn.resolve():
+                repo_syn.mkdir(parents=True, exist_ok=True)
+                atomic_write_text(repo_syn / pairs_name, jsonl_text)
+                atomic_write_text(repo_syn / qa_name, qa_text)
+            saved[f"{key_prefix}_pairs"] = p_dst
+            saved[f"{key_prefix}_qa"] = q_dst
 
     return saved
 
@@ -2733,12 +2855,20 @@ def main() -> None:
     parser.add_argument("--cutmix-alpha", type=float, default=1.0)
     parser.add_argument("--no-iou-fallback", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--out-dir", type=str, default=None, help="Independent synthetic output directory (avoids overwriting frozen Drive/repo manifests)")
+    parser.add_argument("--split-out-dir", type=str, default=None, help="Independent split output directory for proxy_ls.json")
+    parser.add_argument("--overwrite", action="store_true", help="Explicitly allow replacing existing synthetic/split artifacts")
     args = parser.parse_args()
+
+    out_dir = Path(args.out_dir) if args.out_dir else None
+    split_out_dir = Path(args.split_out_dir) if args.split_out_dir else None
 
     corpus = load_data(args.data)
     split_path = REPO_ROOT / args.split if not Path(args.split).is_absolute() else Path(args.split)
     comp_gen = json.loads(split_path.read_text(encoding="utf-8"))
-    verify_split_integrity(corpus, comp_gen, split_file=split_path)
+    if comp_gen.get("split_name") != "comp_gen":
+        raise ValueError("Synthetic source IDs must come from comp_gen.train")
+    verify_split_integrity(corpus, comp_gen, split_file=split_path, require_parent=True)
 
     if args.mode == "proxy_ls":
         res = build_proxy_ls_split_and_manifest(
@@ -2747,7 +2877,18 @@ def main() -> None:
             target_pairs=args.target_pairs,
             seed=args.seed,
         )
-        paths = save_proxy_ls_artifacts(res)
+        if out_dir is not None and split_out_dir is None:
+            split_out_dir = out_dir / "splits"
+        elif split_out_dir is not None and out_dir is None:
+            out_dir = split_out_dir / "synthetic"
+        paths = save_proxy_ls_artifacts(
+            res,
+            parent_dir=split_path.parent,
+            corpus=corpus,
+            split_out_dir=split_out_dir,
+            syn_out_dir=out_dir,
+            overwrite=args.overwrite,
+        )
         print("Saved proxy_ls split & manifest:", {k: str(v) for k, v in paths.items()})
         print("Split stats:", json.dumps(res["split"]["stats"], indent=2, ensure_ascii=False))
         print("QA Summary:", json.dumps(res["qa_summary"], indent=2, ensure_ascii=False))
@@ -2762,8 +2903,10 @@ def main() -> None:
         )
         paths = save_local_transplant_artifacts(
             res,
+            out_dir=out_dir,
             dataset_fingerprint=corpus.dataset_fingerprint,
             split_fingerprint=comp_gen["split_fingerprint"],
+            overwrite=args.overwrite,
         )
         print("Saved local_transplant manifests:", {k: str(v) for k, v in paths.items()})
         print("All-13 QA:", json.dumps(res["qa_all13"], indent=2, ensure_ascii=False))
@@ -2781,8 +2924,10 @@ def main() -> None:
         )
         paths = save_synthetic_artifacts(
             res,
+            out_dir=out_dir,
             dataset_fingerprint=corpus.dataset_fingerprint,
             split_fingerprint=comp_gen["split_fingerprint"],
+            overwrite=args.overwrite,
         )
         print("Saved paired synthetic pools:", {k: str(v) for k, v in paths.items()})
         print("QA Summary:", json.dumps(res["qa_summary"], indent=2, ensure_ascii=False))
@@ -2798,15 +2943,21 @@ def main() -> None:
         )
         paths = save_real_resample_artifacts(
             res,
+            out_dir=out_dir,
             dataset_fingerprint=corpus.dataset_fingerprint,
             split_fingerprint=comp_gen["split_fingerprint"],
             b2_pairs_fingerprint=compute_pairs_fingerprint(b2_pairs),
+            overwrite=args.overwrite,
         )
         print("Saved real_resample manifest:", {k: str(v) for k, v in paths.items()})
         print("QA Summary:", json.dumps(res["qa_summary"], indent=2, ensure_ascii=False))
         return
 
     modes = ["mixup", "cutmix"] if args.mode == "soft_all" else [args.mode]
+    folders = {out_dir} if out_dir is not None else {get_drive_root(create=True) / "synthetic", REPO_ROOT / "synthetic"}
+    targets = [folder / filename for folder in folders for m in modes for filename in _SOFT_OUTPUT_NAMES[m]]
+    _assert_no_existing_artifacts(targets, overwrite=args.overwrite, label=args.mode)
+    pending = {}
     for m in modes:
         alpha = args.mixup_alpha if m == "mixup" else args.cutmix_alpha
         res = build_soft_mix_manifest(
@@ -2817,14 +2968,18 @@ def main() -> None:
             alpha=alpha,
             seed=args.seed,
         )
-        paths = save_soft_mix_artifacts(
-            res,
-            mode=m,
-            dataset_fingerprint=corpus.dataset_fingerprint,
-            split_fingerprint=comp_gen["split_fingerprint"],
-        )
+        pending[m] = res
+    with rollback_files(targets):
+        outputs = {
+            m: save_soft_mix_artifacts(
+                res, mode=m, out_dir=out_dir, dataset_fingerprint=corpus.dataset_fingerprint,
+                split_fingerprint=comp_gen["split_fingerprint"], overwrite=args.overwrite,
+            )
+            for m, res in pending.items()
+        }
+    for m, paths in outputs.items():
         print(f"Saved {m} manifest:", {k: str(v) for k, v in paths.items()})
-        print(f"{m} QA Summary:", json.dumps(res["qa_summary"], indent=2, ensure_ascii=False))
+        print(f"{m} QA Summary:", json.dumps(pending[m]["qa_summary"], indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

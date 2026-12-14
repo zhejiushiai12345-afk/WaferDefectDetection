@@ -5,12 +5,16 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import hashlib
+import importlib.metadata
 import json
 import math
+import platform
 import random
 import shutil
 import subprocess
 import time
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +23,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from src import INPUT_SHAPE, LABEL_ORDER, NUM_CLASSES
+from src.archive import document_sha256, load_checked_checkpoint, verify_run_file
 from src.augment import (
     reconstruct_proxy_ls_wafer,
     reconstruct_soft_mix_sample,
@@ -26,26 +31,32 @@ from src.augment import (
     verify_proxy_ls_manifest,
     verify_real_resample_manifest,
     verify_soft_mix_manifest,
-    verify_synthetic_pool,
+    load_verified_union_pool,
 )
 from src.dataset import WaferCorpus, WaferDataset, encode, load_data, verify_split_integrity
 from src.evaluate import (
+    DECODE_MODES,
     compute_macro_ap,
     compute_metrics,
     decode_predictions,
     evaluate_from_logits,
     fit_val_thresholds,
     infer_split_logits,
+    resolve_checkpoint_thresholds,
 )
 from src.losses import build_loss, compute_pos_weight
 from src.model import build_model
 from src.paths import (
     REPO_ROOT,
+    archive_index,
     atomic_copy,
+    file_sha256,
     atomic_write_text,
+    find_registered_run,
     get_drive_root,
     is_colab,
     resolve_data_path,
+    rollback_files,
     stage_to_colab_cache,
 )
 
@@ -72,6 +83,34 @@ def get_git_commit() -> str:
         return "unknown"
 
 
+def runtime_provenance(config: dict[str, Any]) -> dict[str, Any]:
+    """Identify the source tree even for uncommitted work or an unpacked copy."""
+    source_root = Path(__file__).resolve().parent
+    sources = {
+        path.relative_to(source_root).as_posix(): hashlib.sha256(
+            path.read_bytes().replace(b"\r\n", b"\n")
+        ).hexdigest()
+        for path in sorted(source_root.rglob("*.py"))
+    }
+    versions = {"python": platform.python_version(), "torch": str(torch.__version__), "numpy": np.__version__}
+    for name in ("torchvision", "scipy", "scikit-learn", "pandas"):
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[name] = "unknown"
+    return {
+        "source_sha256": document_sha256(sources),
+        "config_sha256": document_sha256(config),
+        "versions": versions,
+        "torch_cuda_build": torch.version.cuda,
+        "torch_threads": torch.get_num_threads(),
+        "matmul_precision": torch.get_float32_matmul_precision(),
+        "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
+        "cudnn_deterministic": torch.backends.cudnn.deterministic,
+        "cudnn_benchmark": torch.backends.cudnn.benchmark,
+    }
+
+
 SNAPSHOT_FILES: tuple[str, ...] = (
     "best.pth",
     "thresholds.json",
@@ -94,20 +133,125 @@ def _promote_snapshot_to_run_dir(
         src = snap_dir / fname
         if not src.exists():
             raise FileNotFoundError(f"Snapshot '{snap_dir}' is incomplete: missing '{fname}'")
-    for fname in files:
-        atomic_copy(snap_dir / fname, run_dir / fname)
+    with rollback_files(run_dir / fname for fname in files):
+        for fname in files:
+            atomic_copy(snap_dir / fname, run_dir / fname)
 
 
-def recover_best_snapshot(run_dir: str | Path) -> dict[str, Any]:
-    """Restore top-level `run_dir` artifacts from the last atomically committed `latest_best.json` snapshot."""
+def _verify_snapshot_contents(snap_dir: Path, index: dict[str, Any], meta: dict[str, Any]) -> None:
+    """Bind a recovery to the reviewed archive or to the hashes committed by the writer."""
+    for name in SNAPSHOT_FILES:
+        if not (snap_dir / name).is_file():
+            raise FileNotFoundError(f"Snapshot '{snap_dir}' is incomplete: missing '{name}'")
+    directory = snap_dir.parent.parent
+    match = find_registered_run(directory)
+    rel = f"{meta['experiment_id']}/seed{meta.get('seed')}/{meta['run_id']}"
+    if match and rel != match["rel_run"]:
+        raise ValueError(f"Registered snapshot identity mismatch in '{directory}'")
+    record = archive_index().get(rel)
+    if record is not None:
+        verify_run_file(rel, directory / "latest_best.json")
+        expected = record["snapshot_files"]
+    else:
+        expected = index.get("file_sha256")
+        if index.get("snapshot_version", 1) != 1 and not expected:
+            raise ValueError(f"Missing snapshot checksums in '{directory}'")
+    if expected is not None:
+        if not isinstance(expected, dict) or set(expected) != set(SNAPSHOT_FILES):
+            raise ValueError(f"Invalid snapshot checksum inventory in '{snap_dir}'")
+        for name, digest in expected.items():
+            if file_sha256(snap_dir / name) != digest:
+                raise ValueError(f"Snapshot SHA-256 mismatch for '{snap_dir / name}'")
+    else:
+        warnings.warn(f"Legacy snapshot without independent file digests in '{directory}'", stacklevel=2)
+    if meta.get("status") != "running" or meta.get("best_snapshot") != index["snapshot_rel"]:
+        raise ValueError(f"Unexpected snapshot metadata in '{snap_dir}'")
+    for stem in ("metrics", "per_class"):
+        if file_sha256(snap_dir / f"{stem}.csv") != file_sha256(snap_dir / f"{stem}_val.csv"):
+            raise ValueError(f"Inconsistent validation tables in '{snap_dir}'")
+    path = snap_dir / "best.pth"
+    payload = load_checked_checkpoint(path)
+    for key in ("experiment_id", "run_id", "seed", "best_step", "dataset_fingerprint",
+                "split_fingerprint", "pairs_fingerprint", "synthetic_fingerprint"):
+        if payload.get(key) != meta.get(key) or (key != "seed" and meta.get(key) != index.get(key)):
+            raise ValueError(f"Checkpoint {key} mismatch in '{snap_dir}'")
+    if payload.get("runtime_provenance") != meta.get("runtime_provenance"):
+        raise ValueError(f"Snapshot runtime provenance mismatch in '{snap_dir}'")
+    resolve_checkpoint_thresholds(payload, ckpt_path=path)
+
+
+def _protect_test_tables(directory: Path) -> None:
+    """A stale running flag must never authorize dropping the test portion of a merged table."""
+    for name in ("predictions.csv", "metrics_test.csv", "per_class_test.csv"):
+        if (directory / name).exists() or (directory / name).is_symlink():
+            raise FileExistsError(f"Refusing in-place snapshot recovery over test results in '{directory}'")
+    for name in ("metrics.csv", "per_class.csv"):
+        table = directory / name
+        if table.exists():
+            with table.open(encoding="utf-8-sig", newline="") as stream:
+                rows = csv.DictReader(stream)
+                if "split" not in (rows.fieldnames or ()) or any(row.get("split") != "val" for row in rows):
+                    raise FileExistsError(f"Refusing to overwrite test or ambiguous results in '{table}'")
+
+
+def recover_best_snapshot(
+    run_dir: str | Path,
+    *,
+    target_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Restore top-level artifacts from the last atomically committed `latest_best.json` snapshot.
+
+    Completed or registered runs are protected from in-place modification: pass `target_dir`
+    to recover snapshot files into a fresh directory. Unregistered incomplete/interrupted runs
+    can still be recovered in-place.
+    """
     rdir = Path(run_dir)
     idx_path = rdir / "latest_best.json"
     if not idx_path.exists():
         raise FileNotFoundError(f"No committed best-step snapshot index found at '{idx_path}'")
     index_doc = json.loads(idx_path.read_text(encoding="utf-8"))
-    snap_rel = str(index_doc["snapshot_rel"])
+    if not isinstance(index_doc, dict) or idx_path.is_symlink():
+        raise ValueError(f"Invalid snapshot index '{idx_path}'")
+    step = index_doc.get("best_step")
+    if type(step) is not int or step <= 0:
+        raise ValueError(f"Invalid best_step in {idx_path}")
+    snap_rel = f"snapshots/step_{step:06d}"
     snap_dir = rdir / snap_rel
-    files = list(index_doc.get("files", SNAPSHOT_FILES))
+    files = index_doc.get("files", list(SNAPSHOT_FILES))
+    if (index_doc.get("snapshot_rel") != snap_rel or files != list(SNAPSHOT_FILES)
+            or snap_dir.resolve() != rdir.resolve() / snap_rel
+            or any((snap_dir / name).is_symlink() for name in files)):
+        raise ValueError(f"Invalid snapshot path or file set in '{idx_path}'")
+    snapshot_meta = json.loads((snap_dir / "metadata.json").read_text(encoding="utf-8"))
+    for field in ("experiment_id", "run_id", "dataset_fingerprint", "split_fingerprint", "best_step"):
+        if not index_doc.get(field) or index_doc[field] != snapshot_meta.get(field):
+            raise ValueError(f"Snapshot {field} mismatch with '{idx_path}'")
+
+    _verify_snapshot_contents(snap_dir, index_doc, snapshot_meta)
+    if target_dir is not None:
+        dst_dir = Path(target_dir)
+        if dst_dir.resolve() == rdir.resolve() or rdir.resolve() in dst_dir.resolve().parents:
+            raise FileExistsError(f"Refusing in-place snapshot recovery inside '{rdir}'. Specify a new target_dir.")
+        _assert_run_dir_writable(dst_dir, get_drive_root(create=False))
+        _promote_snapshot_to_run_dir(dst_dir, snap_dir, files)
+        return index_doc
+
+    if find_registered_run(rdir):
+        raise FileExistsError(f"Refusing in-place snapshot recovery on registered run '{rdir}'. Use target_dir.")
+    meta_path = rdir / "metadata.json"
+    if meta_path.exists() or meta_path.is_symlink():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Unreadable metadata '{meta_path}'. Recover into a new target_dir.") from exc
+        if (not isinstance(meta, dict) or meta.get("status") != "running"
+                or any(meta.get(k) != snapshot_meta.get(k)
+                       for k in ("experiment_id", "run_id", "seed", "dataset_fingerprint", "split_fingerprint"))):
+            raise FileExistsError(f"Refusing in-place snapshot recovery on completed or ambiguous run '{rdir}'. Use target_dir.")
+    elif (rdir / "train_log.csv").exists() or (rdir / "predictions.csv").exists():
+        raise FileExistsError(f"Refusing in-place snapshot recovery without metadata in '{rdir}'. Use target_dir.")
+
+    _protect_test_tables(rdir)
     _promote_snapshot_to_run_dir(rdir, snap_dir, files)
     return index_doc
 
@@ -285,6 +429,134 @@ class _TrainPoolDataset(Dataset):
         raise RuntimeError(f"Pool index {pool_idx} out of bounds for raw size {self.n_raw}")
 
 
+EXPECTED_WEIGHT_RULE_BY_LOSS: dict[str, str] = {
+    "bce": "none",
+    "focal": "none",
+    "focal_loss": "none",
+    "weighted_bce": "sqrt_neg_pos_ratio_cap",
+}
+
+ALLOWED_MATCH_MODES_BY_AUG: dict[str, frozenset[str]] = {
+    "none": frozenset({"none"}),
+    "union_direct": frozenset({"strict_then_iou098", "strict"}),
+    "union_denoised": frozenset({"strict_then_iou098", "strict"}),
+    "real_resample": frozenset({"slot_aligned_real_2mix", "strict_manifest"}),
+    "mixup": frozenset({"strict_manifest", "online_unmatched"}),
+    "cutmix": frozenset({"strict_manifest", "online_unmatched"}),
+    "local_transplant_s5": frozenset({"strict_diversified_s5_866", "strict_manifest"}),
+    "local_transplant_all13": frozenset({"strict_diversified_all13_2253", "strict_manifest"}),
+    "full_or_all13": frozenset({"strict_diversified_all13_2253_full_or", "strict_manifest"}),
+    "proxy_full_or": frozenset({"strict_unique_200", "strict_manifest"}),
+    "proxy_local_or": frozenset({"strict_unique_200", "strict_manifest"}),
+    "proxy_random_or": frozenset({"strict_unique_200", "strict_manifest"}),
+}
+
+
+def validate_training_config(cfg: dict[str, Any]) -> None:
+    """Validate runtime hyperparameters and frozen contract fields before training starts."""
+    for key in ("seed", "batch_size", "max_steps", "eval_interval"):
+        if key in cfg and type(cfg[key]) is not int:
+            raise ValueError(f"{key} must be an integer")
+    if not 0 <= cfg.get("seed", 42) < 2**32:
+        raise ValueError("seed must be in [0, 2**32)")
+    for key in ("weight_decay", "synthetic_ratio"):
+        value = float(cfg.get(key, 0.0))
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{key} must be nonnegative and finite")
+    batch_size = int(cfg.get("batch_size", 128))
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+
+    lr = float(cfg.get("lr", 1e-3))
+    if not math.isfinite(lr) or lr <= 0:
+        raise ValueError(f"lr must be finite and positive, got {lr}")
+
+    if "max_steps" not in cfg:
+        raise ValueError("Training config requires 'max_steps'")
+    max_steps = int(cfg["max_steps"])
+    if max_steps <= 0:
+        raise ValueError(f"max_steps must be positive, got {max_steps}")
+
+    if "eval_interval" in cfg and cfg["eval_interval"] is not None:
+        ev_int = int(cfg["eval_interval"])
+        if ev_int <= 0:
+            raise ValueError(f"eval_interval must be positive, got {ev_int}")
+
+    weight_cap = float(cfg.get("weight_cap", 15.0))
+    if not math.isfinite(weight_cap) or weight_cap <= 0:
+        raise ValueError(f"weight_cap must be finite and positive, got {weight_cap}")
+
+    loss_name = str(cfg.get("loss", "weighted_bce")).strip().lower()
+    if loss_name not in EXPECTED_WEIGHT_RULE_BY_LOSS:
+        raise ValueError(
+            f"Unsupported loss '{cfg.get('loss')}'. Expected one of {sorted(EXPECTED_WEIGHT_RULE_BY_LOSS)}"
+        )
+
+    if "weight_rule" in cfg and cfg["weight_rule"] is not None:
+        rule = str(cfg["weight_rule"]).strip().lower()
+        expected_rule = EXPECTED_WEIGHT_RULE_BY_LOSS[loss_name]
+        if rule != expected_rule:
+            raise ValueError(
+                f"Config contract mismatch: weight_rule='{cfg['weight_rule']}' is incompatible with "
+                f"loss='{loss_name}' (expected '{expected_rule}')."
+            )
+
+    if "threshold" in cfg and cfg["threshold"] is not None:
+        thr = float(cfg["threshold"])
+        if not math.isfinite(thr) or abs(thr - 0.5) > 1e-9:
+            raise ValueError(
+                f"Config contract mismatch: frozen raw threshold must be 0.5, got {cfg['threshold']}."
+            )
+
+    if "decode_protocol" in cfg and cfg["decode_protocol"] is not None:
+        proto = [str(m).strip() for m in cfg["decode_protocol"]]
+        if proto != list(DECODE_MODES):
+            raise ValueError(
+                f"Config contract mismatch: decode_protocol={proto} does not match frozen protocol {list(DECODE_MODES)}."
+            )
+
+    augmentation = str(cfg.get("augmentation", "none")).strip().lower()
+    if augmentation not in SUPPORTED_AUGMENTATIONS:
+        raise ValueError(
+            f"Unsupported augmentation '{augmentation}'. Expected one of {SUPPORTED_AUGMENTATIONS}"
+        )
+
+    if "match_mode" in cfg and cfg["match_mode"] is not None:
+        mm = str(cfg["match_mode"]).strip().lower()
+        allowed_mm = ALLOWED_MATCH_MODES_BY_AUG[augmentation]
+        if mm not in allowed_mm:
+            raise ValueError(
+                f"Config contract mismatch: match_mode='{cfg['match_mode']}' is unsupported for "
+                f"augmentation='{augmentation}' (allowed: {sorted(allowed_mm)})."
+            )
+    if augmentation in ("mixup", "cutmix"):
+        # Older configs specify an offline manifest without naming the mode.
+        pairs_path = str(cfg.get("pairs_path") or "").strip()
+        mode = str(cfg.get("match_mode") or "strict_manifest").strip().lower()
+        if mode == "strict_manifest" and not pairs_path:
+            raise ValueError(f"Config contract mismatch: {augmentation} strict_manifest requires pairs_path")
+        if mode == "online_unmatched" and cfg.get("pairs_path"):
+            raise ValueError("Config contract mismatch: online_unmatched cannot specify pairs_path")
+        alpha = float(cfg.get(f"{augmentation}_alpha", 0.4 if augmentation == "mixup" else 1.0))
+        if not math.isfinite(alpha) or alpha <= 0:
+            raise ValueError(f"{augmentation}_alpha must be positive and finite")
+
+
+def _assert_run_dir_writable(run_dir: Path, drive_root: Path) -> None:
+    """Protect registered runs and existing non-empty run directories from accidental overwrite."""
+    reg_match = find_registered_run(run_dir, drive_root=drive_root)
+    if reg_match is not None:
+        raise FileExistsError(
+            f"Refusing to overwrite registered run directory '{run_dir}' "
+            f"(protected by {reg_match['registry_name']}); specify a new --run-id."
+        )
+
+    if run_dir.exists() and any(run_dir.iterdir()):
+        raise FileExistsError(
+            f"Refusing to overwrite existing non-empty run directory '{run_dir}'; specify a new --run-id."
+        )
+
+
 def train(
     config: dict[str, Any],
     max_steps_override: int | None = None,
@@ -295,14 +567,18 @@ def train(
     """Execute a single multi-label training run and persist artifacts atomically."""
     cfg = dict(config)
     if max_steps_override is not None:
-        cfg["max_steps"] = int(max_steps_override)
+        cfg["max_steps"] = max_steps_override
     if eval_interval_override is not None:
-        cfg["eval_interval"] = int(eval_interval_override)
+        cfg["eval_interval"] = eval_interval_override
+
+    validate_training_config(cfg)
 
     exp_id = str(cfg["experiment_id"])
     seed = int(cfg.get("seed", 42))
+    cfg["seed"] = seed
     arch = str(cfg.get("arch", "resnet18"))
-    loss_name = str(cfg.get("loss", "weighted_bce"))
+    loss_name = str(cfg.get("loss", "weighted_bce")).strip().lower()
+    cfg["loss"] = loss_name
     batch_size = int(cfg.get("batch_size", 128))
     lr = float(cfg.get("lr", 1e-3))
     weight_decay = float(cfg.get("weight_decay", 1e-4))
@@ -310,10 +586,6 @@ def train(
     eval_interval = max(1, int(cfg.get("eval_interval", max(1, max_steps // 10))))
     weight_cap = float(cfg.get("weight_cap", 15.0))
     augmentation = str(cfg.get("augmentation", "none")).strip().lower()
-    if augmentation not in SUPPORTED_AUGMENTATIONS:
-        raise ValueError(
-            f"Unsupported augmentation '{augmentation}'. Expected one of {SUPPORTED_AUGMENTATIONS}"
-        )
     mixup_alpha = float(cfg.get("mixup_alpha", 0.4))
     cutmix_alpha = float(cfg.get("cutmix_alpha", 1.0))
 
@@ -336,6 +608,7 @@ def train(
         split_file=split_file,
         experiment_id=exp_id,
         augmentation=augmentation,
+        require_parent=True,
     )
     dataset_fp = verified_fp["dataset_fingerprint"]
     split_fp = verified_fp["split_fingerprint"]
@@ -369,25 +642,8 @@ def train(
         syn_file = resolve_data_path(syn_rel)
         if not syn_file.exists():
             raise FileNotFoundError(f"Synthetic pool not found at {syn_file}. Run `python -m src.augment` first.")
-        with np.load(syn_file, allow_pickle=False) as sz:
-            syn_wafers = sz["wafers"].astype(np.uint8)
-            syn_y = sz["y"].astype(np.float32)
-            syn_ids = [str(s) for s in sz["pair_ids"].tolist()]
-            npz_meta = {
-                k: str(sz[k].item())
-                for k in ("variant", "dataset_fingerprint", "split_fingerprint", "pairs_fingerprint")
-                if k in sz
-            }
-        syn_check = verify_synthetic_pool(
-            corpus=corpus,
-            split_data=split_data,
-            syn_wafers=syn_wafers,
-            syn_y=syn_y,
-            syn_ids=syn_ids,
-            pairs_path=pairs_rel,
-            augmentation=augmentation,
-            expected_max_area=int(cfg.get("max_area", 0)) or None,
-            npz_meta=npz_meta,
+        syn_wafers, syn_y, syn_ids, syn_check = load_verified_union_pool(
+            corpus, split_data, syn_file, pairs_rel, augmentation, int(cfg.get("max_area", 0)) or None,
         )
         pairs_fp = syn_check["pairs_fingerprint"]
         synthetic_fp = syn_check["synthetic_fingerprint"]
@@ -471,7 +727,9 @@ def train(
         generated_aug = len(syn_wafers)
     elif augmentation in ("mixup", "cutmix"):
         pairs_rel = cfg.get("pairs_path")
-        if pairs_rel:
+        mm = str(cfg.get("match_mode") or "strict_manifest").strip().lower()
+        cfg["match_mode"] = mm
+        if mm == "strict_manifest":
             exp_alpha = mixup_alpha if augmentation == "mixup" else cutmix_alpha
             soft_check = verify_soft_mix_manifest(
                 corpus=corpus,
@@ -489,6 +747,14 @@ def train(
         else:
             augmentation_mode = "online_unmatched"
 
+    if augmentation != "none" and augmentation_mode != "online_unmatched" and target_aug > 0 and generated_aug != target_aug:
+        warnings.warn(
+            f"[{exp_id}] Offline augmented pool size ({generated_aug}) differs from config target ({target_aug}); "
+            "offline manifests are frozen at generation time and are not regenerated dynamically during train().",
+            UserWarning,
+            stacklevel=2,
+        )
+
     total_pool_size = len(raw_train_ids) + generated_aug
     n_epoch_draw = len(raw_train_ids)  # SPEC §3.3 & §6: B1..B5 draw identical sample count per epoch
     val_ds = WaferDataset.from_split(corpus, val_ids)
@@ -504,14 +770,19 @@ def train(
 
     ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     run_id = run_id_override or f"run_{ts}"
+    for label, component in (("experiment_id", exp_id), ("run_id", run_id)):
+        if component.strip() in ("", ".", "..") or any(c in component for c in ("/", "\\", ":")):
+            raise ValueError(f"Invalid {label}: {component!r}")
     git_commit = get_git_commit()
+    provenance = runtime_provenance(cfg)
     drive_root = get_drive_root(create=True)
     out_rel = Path(cfg.get("output_dir", "results")) / exp_id / f"seed{seed}" / run_id
     run_dir = drive_root / out_rel
+    _assert_run_dir_writable(run_dir, drive_root)
     run_dir.mkdir(parents=True, exist_ok=True)
 
     dev = torch.device(device_override or ("cuda" if torch.cuda.is_available() else "cpu"))
-    gpu_name = torch.cuda.get_device_name(0) if dev.type == "cuda" else "CPU"
+    gpu_name = torch.cuda.get_device_name(dev) if dev.type == "cuda" else "CPU"
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats(dev)
 
@@ -524,9 +795,6 @@ def train(
     best_macro_ap = -1.0
     best_step = 0
     best_valid_cls = 0
-    best_state_dict: dict[str, torch.Tensor] | None = None
-    best_val_logits: np.ndarray | None = None
-    best_val_y: np.ndarray | None = None
 
     log_rows: list[dict[str, Any]] = []
     t0 = time.perf_counter()
@@ -534,6 +802,8 @@ def train(
     epoch_idx = 0
     raw_samples_drawn_total = 0
     augmented_samples_drawn_total = 0
+    interval_loss_sum = 0.0
+    interval_sample_cnt = 0
 
     def _build_metadata(
         status: str,
@@ -552,6 +822,7 @@ def train(
             "priority": cfg.get("priority", "P0"),
             "run_id": run_id,
             "git_commit": git_commit,
+            "runtime_provenance": provenance,
             "dataset_fingerprint": dataset_fp,
             "split_fingerprint": split_fp,
             "split_path": split_rel,
@@ -616,6 +887,7 @@ def train(
             "seed": seed,
             "run_id": run_id,
             "git_commit": git_commit,
+            "runtime_provenance": provenance,
             "dataset_fingerprint": dataset_fp,
             "split_fingerprint": split_fp,
             "split_path": split_rel,
@@ -671,7 +943,9 @@ def train(
             "split_fingerprint": split_fp,
             "pairs_fingerprint": pairs_fp,
             "synthetic_fingerprint": synthetic_fp,
+            "snapshot_version": 2,
             "files": list(SNAPSHOT_FILES),
+            "file_sha256": {name: file_sha256(snap_dir / name) for name in SNAPSHOT_FILES},
         }
         atomic_write_text(run_dir / "latest_best.json", json.dumps(index_doc, indent=2, ensure_ascii=False))
 
@@ -745,8 +1019,14 @@ def train(
             loss.backward()
             optimizer.step()
             global_step += 1
+            batch_n = int(x_b.size(0))
+            interval_loss_sum += loss_val * batch_n
+            interval_sample_cnt += batch_n
 
             if global_step % eval_interval == 0 or global_step == max_steps:
+                mean_train_loss = interval_loss_sum / max(interval_sample_cnt, 1)
+                interval_loss_sum = 0.0
+                interval_sample_cnt = 0
                 model.eval()
                 v_logits, v_y, v_ids = infer_split_logits(model, val_ds, batch_size=max(batch_size, 256), device=dev)
                 with torch.no_grad():
@@ -758,6 +1038,8 @@ def train(
                         .cpu()
                         .item()
                     )
+                if not math.isfinite(v_loss) or not np.isfinite(v_logits).all():
+                    raise RuntimeError(f"Non-finite validation outputs at step {global_step}")
                 macro_ap, valid_cls = compute_macro_ap(v_y, v_logits, require_valid=True)
                 raw_preds = decode_predictions(v_logits, mode="raw")
                 val_m = compute_metrics(v_y, raw_preds)
@@ -768,9 +1050,6 @@ def train(
                     best_macro_ap = macro_ap
                     best_step = global_step
                     best_valid_cls = valid_cls
-                    best_state_dict = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-                    best_val_logits = v_logits
-                    best_val_y = v_y
                     _save_best_checkpoint(global_step, macro_ap, valid_cls, v_logits, v_y, v_ids)
 
                 elapsed = time.perf_counter() - t0
@@ -778,7 +1057,8 @@ def train(
                     {
                         "step": global_step,
                         "epoch": epoch_idx,
-                        "train_loss": round(loss_val, 6),
+                        "train_loss": round(mean_train_loss, 6),
+                        "last_batch_train_loss": round(loss_val, 6),
                         "val_loss": round(v_loss, 6),
                         "val_macro_ap": round(macro_ap, 6),
                         "val_valid_ap_classes": int(valid_cls),
@@ -793,20 +1073,14 @@ def train(
                 _flush_train_log()
                 print(
                     f"[{exp_id} step {global_step}/{max_steps}] "
-                    f"train_loss={loss_val:.4f} val_loss={v_loss:.4f} "
+                    f"train_loss={mean_train_loss:.4f} (last_batch={loss_val:.4f}) val_loss={v_loss:.4f} "
                     f"Macro-AP={macro_ap:.4f} (valid_cls={valid_cls}/{NUM_CLASSES}) "
                     f"raw_EMR={val_m['emr']:.4f} "
                     f"{'(*BEST*)' if is_best else ''}"
                 )
 
-    if best_state_dict is None and best_val_logits is None:
-        # Fallback if max_steps == 0
-        v_logits, v_y, v_ids = infer_split_logits(model, val_ds, batch_size=max(batch_size, 256), device=dev)
-        macro_ap, valid_cls = compute_macro_ap(v_y, v_logits, require_valid=True)
-        best_macro_ap = macro_ap
-        best_step = global_step
-        best_valid_cls = valid_cls
-        _save_best_checkpoint(global_step, macro_ap, valid_cls, v_logits, v_y, v_ids)
+    if best_step == 0:
+        raise RuntimeError(f"Training ended without saving a valid best checkpoint (global_step={global_step}).")
 
     final_snap_rel = f"snapshots/step_{best_step:06d}"
     metadata = _build_metadata(

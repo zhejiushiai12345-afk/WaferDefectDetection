@@ -1,9 +1,8 @@
-"""Pre-registered Stage 3 unified test evaluation & paired comparison for B6_local_s5 & B6_local_all13.
+"""Recheck the paired local-transplant results and their matched full-image OR control.
 
-Enforces the frozen Stage 2 evaluation protocol:
-- Never modifies `results/frozen_registry.json`; reads new candidates from `results/diagnostic_registry.json`.
-- For seed=42 (primary dual-candidate evaluation), requires BOTH `B6_local_s5` and `B6_local_all13`
-  to be registered before evaluating either on `standard.test` (simultaneous freeze discipline).
+The original Stage 3 comparison froze the two local candidates together. The default
+recheck also includes the later same-source full-image control. All requested runs
+must already be registered. Outputs go to a fresh directory. Unpublished subsets stay local.
 - Primary metric: Order 3+4 (n=1,700) Exact Match Rate under `val_threshold+constraint`.
 - Primary comparison: `B6_local_all13` vs `B2_real_resample` (plus full comparisons against B1, B4, B2, B3, B6_local_s5).
 - Reports `raw@0.5`, `val_threshold`, and `val_threshold+constraint` across `overall`, `order_3`, `order_4`,
@@ -14,7 +13,6 @@ Enforces the frozen Stage 2 evaluation protocol:
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import sys
 from pathlib import Path
@@ -29,18 +27,19 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src import LABEL_ORDER, NUM_CLASSES
-from src.dataset import load_data
+from src.archive import read_predictions, read_run_metadata, verify_document, verify_run_file
+from src.dataset import load_data, verify_split_integrity
 from src.evaluate import DECODE_MODES, evaluate_checkpoint
-from src.paths import atomic_copy, atomic_write_text, get_drive_root, resolve_data_path
+from src.paths import read_registry, report_directories, resolve_data_path, write_text_batch
 
 SCRATCH_IDX = LABEL_ORDER.index("S")
 DEFAULT_BASELINES: tuple[str, ...] = ("A2", "B1", "B2", "B3", "B4", "B2_real_resample")
-DEFAULT_CANDIDATES: tuple[str, ...] = ("B6_local_s5", "B6_local_all13")
+DEFAULT_CANDIDATES: tuple[str, ...] = ("B6_local_s5", "B6_local_all13", "B6_full_or_all13")
 
 PAIRED_SPECS_SEED42: tuple[tuple[str, str], ...] = (
     # Primary pre-registered comparison
     ("B6_local_all13", "B2_real_resample"),
-    # Causal 2-factor decomposition on identical 2,253 diversified pairs (when B6_full_or_all13 is included)
+    # Matched comparisons on identical 2,253 diversified pairs (when B6_full_or_all13 is included)
     ("B6_full_or_all13", "B2"),
     ("B6_local_all13", "B6_full_or_all13"),
     ("B6_full_or_all13", "B3"),
@@ -97,12 +96,20 @@ def run_evaluation(
     baselines: tuple[str, ...] = DEFAULT_BASELINES,
     force_reval: bool = False,
     out_dir: Path | None = None,
-    mirror_drive: bool = True,
+    mirror_drive: bool = False,
 ) -> dict[str, pd.DataFrame]:
     frozen_path = REPO_ROOT / "results" / "frozen_registry.json"
     diag_path = REPO_ROOT / "results" / "diagnostic_registry.json"
-    frozen_reg = json.loads(frozen_path.read_text(encoding="utf-8"))
-    diag_reg = json.loads(diag_path.read_text(encoding="utf-8"))
+    frozen_reg = read_registry(frozen_path)
+    diag_reg = read_registry(diag_path)
+    verify_document("results/frozen_registry.json", frozen_reg)
+    verify_document("results/diagnostic_registry.json", diag_reg)
+    if any(reg["status"] != "frozen" for reg in (frozen_reg, diag_reg)):
+        raise ValueError("Both registries must be frozen for historical rechecks")
+    if not candidates or set(frozen_reg["models"]) & set(diag_reg["models"]):
+        raise ValueError("Missing candidates or ambiguous experiment registration")
+    if mirror_drive and (set(candidates) != set(DEFAULT_CANDIDATES) or set(baselines) != set(DEFAULT_BASELINES)):
+        raise ValueError("Partial comparisons are local only. Omit --mirror-drive.")
 
     # Enforce simultaneous lock: all requested candidates must be registered before evaluating any on test
     resolved_runs: dict[str, tuple[Path, str, Path]] = {}
@@ -128,53 +135,40 @@ def run_evaluation(
         if exp_id not in all_exps:
             all_exps.append(exp_id)
 
-    # Evaluate any candidate missing test `predictions.csv` (strictly via frozen checkpoint thresholds)
-    corpus = None
-    for exp_id in candidates:
-        run_dir, _, reg_used = resolved_runs[exp_id]
-        pred_csv = run_dir / "predictions.csv"
-        if force_reval or not pred_csv.exists():
-            if corpus is None:
-                corpus = load_data("data/raw.npz")
-            ckpt_path = run_dir / "best.pth"
-            print(f"[Eval] Running frozen test evaluation for {exp_id} (seed={seed}) from {ckpt_path} ...")
-            evaluate_checkpoint(
-                ckpt_path,
-                split_name="test",
-                corpus=corpus,
-                save_outputs=True,
-                registry_path=reg_used,
-            )
-
-    # Load test predictions, thresholds, and training metadata with strict sample alignment checks
+    target_dir, drive_dir = report_directories("local-transplant", out_dir, mirror_drive)
+    corpus = load_data("data/raw.npz")
+    splits = {}
+    for name in ("standard", "comp_gen"):
+        path = REPO_ROOT / "splits" / f"{name}.json"
+        splits[name] = json.loads(path.read_text(encoding="utf-8"))
+        verify_split_integrity(corpus, splits[name], split_file=path, require_parent=True)
+    ids = splits["standard"]["test_ids"]
+    y_ref = corpus.y[[corpus.id_to_index[sid] for sid in ids]].astype(np.int32)
     data: dict[str, dict[str, Any]] = {}
-    y_ref: np.ndarray | None = None
-    sids_ref: list[str] | None = None
     for exp_id in all_exps:
-        run_dir, rel_run, _ = resolved_runs[exp_id]
-        pred_csv = run_dir / "predictions.csv"
-        if not pred_csv.exists():
-            raise FileNotFoundError(f"Missing test predictions.csv for {exp_id} at '{pred_csv}'")
-        df = pd.read_csv(io.StringIO(pred_csv.read_text(encoding="utf-8")))
-        sids = df["sample_id"].tolist()
-        y_true = np.array([json.loads(s) for s in df["y_true"]], dtype=np.int32)
-        if y_ref is None:
-            y_ref = y_true
-            sids_ref = sids
-        else:
-            if sids != sids_ref or not np.array_equal(y_true, y_ref):
-                raise ValueError(f"Test sample ID or y_true alignment mismatch for {exp_id}")
-
-        thr_doc = json.loads((run_dir / "thresholds.json").read_text(encoding="utf-8"))
-        meta_doc = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
+        run_dir, rel_run, reg_used = resolved_runs[exp_id]
+        split = splits["standard" if exp_id.startswith("A") else "comp_gen"]
+        verify_run_file(rel_run, run_dir / "metadata.json")
+        meta_doc = read_run_metadata(run_dir, rel_run, corpus, split)
+        threshold_file = run_dir / "thresholds.json"
+        verify_run_file(rel_run, threshold_file)
+        thr_doc = json.loads(threshold_file.read_text(encoding="utf-8"))
+        regenerate = ((force_reval and exp_id in candidates) or not (run_dir / "predictions.csv").exists())
+        prediction_dir = run_dir
+        if regenerate:
+            prediction_dir = target_dir / "predictions" / rel_run
+            ckpt_path = run_dir / "best.pth"
+            print(f"[Eval] Re-evaluating {exp_id} (seed={seed}) -> {prediction_dir}")
+            evaluate_checkpoint(
+                ckpt_path, split_name="test", corpus=corpus, save_outputs=True,
+                registry_path=reg_used, output_dir=prediction_dir,
+            )
+        _, _, decoded = read_predictions(prediction_dir, rel_run, "test", corpus, ids, regenerated=regenerate)
         data[exp_id] = {
-            "rel_run": rel_run,
-            "meta": meta_doc,
-            "thresholds": np.array(thr_doc["thresholds"], dtype=np.float32),
-            **{m: np.array([json.loads(s) for s in df[f"pred_{m}"]], dtype=np.int32) for m in DECODE_MODES},
+            "rel_run": rel_run, "meta": meta_doc,
+            "thresholds": np.array(thr_doc["thresholds"], dtype=np.float32), **decoded,
         }
 
-    assert y_ref is not None
     orders = y_ref.sum(axis=1)
     has_s = y_ref[:, SCRATCH_IDX] == 1
     m34 = (orders == 3) | (orders == 4)
@@ -268,27 +262,17 @@ def run_evaluation(
                         "mcnemar_exact_p": round(_exact_mcnemar_p(a_only, b_only), 6),
                     }
                 )
-    df_paired = pd.DataFrame(paired_rows)
-
-    # Save outputs atomically and mirror to Google Drive
+    df_paired = pd.DataFrame(paired_rows, columns=[
+        "seed", "decode_mode", "scope", "n", "model_a", "model_b", "emr_a", "emr_b", "delta_pp",
+        "both_ok", "a_corrected_b", "a_regressed_b", "both_bad", "net_diff", "mcnemar_exact_p",
+    ])
     suffix = "" if seed == 42 else f"_seed{seed}"
-    target_dir = out_dir or (REPO_ROOT / "results" / "error_analysis" / "local_transplant_eval")
-    target_dir.mkdir(parents=True, exist_ok=True)
-    drive_dir = (
-        get_drive_root(create=True) / "results" / "error_analysis" / "local_transplant_eval"
-        if mirror_drive
-        else None
-    )
-
-    for fname, df_out in (
-        (f"local_transplant_test_summary{suffix}.csv", df_sum),
-        (f"local_transplant_test_paired{suffix}.csv", df_paired),
-    ):
-        dst = target_dir / fname
-        atomic_write_text(dst, df_out.to_csv(index=False))
-        if drive_dir is not None and drive_dir.resolve() != target_dir.resolve():
-            drive_dir.mkdir(parents=True, exist_ok=True)
-            atomic_copy(dst, drive_dir / fname)
+    tables = {
+        f"local_transplant_test_summary{suffix}.csv": df_sum.to_csv(index=False),
+        f"local_transplant_test_paired{suffix}.csv": df_paired.to_csv(index=False),
+    }
+    write_text_batch({root / name: text for root in (target_dir, drive_dir) if root is not None
+                      for name, text in tables.items()})
 
     # Concise decision-gate printout
     print(f"\n=== LOCAL TRANSPLANT TEST SUMMARY (seed={seed}, val_threshold+constraint) ===")
@@ -320,10 +304,10 @@ def run_evaluation(
         r_op = sub_p[(sub_p["model_a"] == "B6_local_all13") & (sub_p["model_b"] == "B6_full_or_all13")].iloc[0]
         r_tot = sub_p[(sub_p["model_a"] == "B6_local_all13") & (sub_p["model_b"] == "B2")].iloc[0]
         print(
-            "\n[2-FACTOR CAUSAL ATTRIBUTION (order_3_4 n=1,700, val_threshold+constraint)]\n"
-            f"  1) Pure pair diversity (B6_full_or_all13 vs old B2): {r_div['emr_a']*100:.2f}% vs {r_div['emr_b']*100:.2f}% "
+            "\n[MATCHED-RUN COMPARISONS (order_3_4 n=1,700, val_threshold+constraint)]\n"
+            f"  1) Change of source pairs (B6_full_or_all13 vs old B2): {r_div['emr_a']*100:.2f}% vs {r_div['emr_b']*100:.2f}% "
             f"| corr={int(r_div['a_corrected_b'])}, reg={int(r_div['a_regressed_b'])}, net={int(r_div['net_diff']):+d} ({r_div['delta_pp']:+.2f} pp, p={r_div['mcnemar_exact_p']:.4g})\n"
-            f"  2) Pure local transplant (B6_local_all13 vs B6_full_or_all13, same 2,253 pairs): {r_op['emr_a']*100:.2f}% vs {r_op['emr_b']*100:.2f}% "
+            f"  2) Change of operator (B6_local_all13 vs B6_full_or_all13, same 2,253 pairs): {r_op['emr_a']*100:.2f}% vs {r_op['emr_b']*100:.2f}% "
             f"| corr={int(r_op['a_corrected_b'])}, reg={int(r_op['a_regressed_b'])}, net={int(r_op['net_diff']):+d} ({r_op['delta_pp']:+.2f} pp, p={r_op['mcnemar_exact_p']:.4g})\n"
             f"  3) Total combined shift (B6_local_all13 vs old B2): {r_tot['emr_a']*100:.2f}% vs {r_tot['emr_b']*100:.2f}% "
             f"| net={int(r_tot['net_diff']):+d} ({r_tot['delta_pp']:+.2f} pp)"
@@ -350,7 +334,9 @@ def main() -> None:
     parser.add_argument("--baselines", type=str, nargs="+", default=list(DEFAULT_BASELINES))
     parser.add_argument("--force-reval", action="store_true")
     parser.add_argument("--out-dir", type=str, default=None)
-    parser.add_argument("--no-drive-mirror", action="store_true")
+    mirror = parser.add_mutually_exclusive_group()
+    mirror.add_argument("--mirror-drive", action="store_true", help="Copy this recheck to a fresh Drive directory")
+    mirror.add_argument("--no-drive-mirror", action="store_true", help="Keep results local (default)")
     args = parser.parse_args()
 
     out = Path(args.out_dir) if args.out_dir else None
@@ -360,7 +346,7 @@ def main() -> None:
         baselines=tuple(args.baselines),
         force_reval=args.force_reval,
         out_dir=out,
-        mirror_drive=not args.no_drive_mirror,
+        mirror_drive=args.mirror_drive,
     )
 
 

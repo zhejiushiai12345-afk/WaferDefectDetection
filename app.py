@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import json
-
 import streamlit as st
 
 from src import LABEL_ORDER
 from src.paths import REPO_ROOT, get_drive_root
 from ui.analytics import render_analytics_page
 from ui.diagnosis import render_diagnosis_page
-from ui.registry import get_current_registry, resolve_registered_models, try_load_corpus
+from ui.registry import get_current_registry, load_reviewed_split, resolve_registered_models, try_load_corpus
 from ui.synthesis_lab import render_synthesis_lab_page
 
 st.set_page_config(
@@ -43,8 +41,15 @@ def _render_sidebar_overview() -> str:
         std_path = REPO_ROOT / "splits" / "standard.json"
         cg_path = REPO_ROOT / "splits" / "comp_gen.json"
         if std_path.exists() and cg_path.exists():
-            std_doc = json.loads(std_path.read_text(encoding="utf-8"))
-            cg_doc = json.loads(cg_path.read_text(encoding="utf-8"))
+            try:
+                std_doc = load_reviewed_split("standard", corpus)
+                cg_doc = load_reviewed_split("comp_gen", corpus)
+            except (OSError, ValueError, KeyError) as exc:
+                st.warning(f"划分尚未通过核验，暂不显示样本统计。{exc}")
+                std_doc = cg_doc = None
+        else:
+            std_doc = cg_doc = None
+        if std_doc and cg_doc:
             st.markdown(
                 f"- **Standard 划分**: `{len(std_doc['train_ids'])} / {len(std_doc['val_ids'])} / {len(std_doc['test_ids'])}`"
             )

@@ -12,7 +12,7 @@ Evaluated on BOTH:
 - `orig_b2_173`: exact 173 L+S pairs from `synthetic/pairs.jsonl` (164 unique L, 12 unique S)
 - `diverse_173`: 173 strictly mask-matched pairs from `comp_gen.train` with 173 unique L and 173 unique S
 
-Outputs under `results/error_analysis/`:
+A new report directory contains the following files.
 - `ls_prototype_distribution.csv`: full quantiles (mean, std, P10, P25, median, P75, P90)
 - `ls_prototype_discriminator.csv`: strictly source-disjoint Real_L+S vs synthetic ROC-AUC
 - `ls_prototype_extraction_qa.csv`: per-pair scratch extraction QA metrics
@@ -44,7 +44,7 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.domain_shift_audit import extract_wafer_morphology
 from src.augment import clean_mask, load_pairs_manifest
 from src.dataset import hash_wafer, load_data, verify_split_integrity
-from src.paths import atomic_copy, atomic_write_text, get_drive_root
+from src.paths import atomic_copy, atomic_write_text, report_directories
 
 STRUCT_8 = np.ones((3, 3), dtype=int)
 
@@ -275,8 +275,10 @@ def eval_source_disjoint_auc(
         if len(syn_tr) < 10 or len(syn_ev) < 10:
             continue
 
-        assert not (set(syn_tr["source_id_a"]) & set(syn_ev["source_id_a"]))
-        assert not (set(syn_tr["source_id_b"]) & set(syn_ev["source_id_b"]))
+        train_sources = set(syn_tr["source_id_a"]) | set(syn_tr["source_id_b"])
+        eval_sources = set(syn_ev["source_id_a"]) | set(syn_ev["source_id_b"])
+        if train_sources & eval_sources:
+            raise ValueError("Source leakage between discriminator train and evaluation splits")
 
         pr = rng.permutation(real_idxs)
         r_pt = int(round(0.6 * len(pr)))
@@ -401,11 +403,11 @@ def save_inspection_gallery(
     canvas.save(out_png)
 
 
-def run_prototype(out_dir: Path | None = None, mirror_drive: bool = True, seed: int = 42) -> None:
+def run_prototype(out_dir: Path | None = None, mirror_drive: bool = False, seed: int = 42) -> None:
     corpus = load_data("data/raw.npz")
     cg_path = REPO_ROOT / "splits" / "comp_gen.json"
     cg = json.loads(cg_path.read_text(encoding="utf-8"))
-    verify_split_integrity(corpus, cg, split_file=cg_path)
+    verify_split_integrity(corpus, cg, split_file=cg_path, require_parent=True)
 
     # Real L+S wafers strictly from comp_gen.train (n=200)
     real_rows = []
@@ -525,8 +527,8 @@ def run_prototype(out_dir: Path | None = None, mirror_drive: bool = True, seed: 
                 r_mask[pts[:, 0], pts[:, 1]] = True
             w_rand = compose_wafer(valid, fa | r_mask)
             net_rand = int((r_mask & (~fa)).sum())
-            assert net_local == net_rand, f"Net-added mismatch on {rec['pair_id']}: {net_local} vs {net_rand}"
-            assert int((w_local == 2).sum()) == int((w_rand == 2).sum())
+            if net_local != net_rand or (w_local == 2).sum() != (w_rand == 2).sum():
+                raise ValueError(f"Net-added mismatch on {rec['pair_id']}: {net_local} vs {net_rand}")
             qa_rows.append(
                 {
                     "pair_set": set_name,
@@ -656,9 +658,7 @@ def run_prototype(out_dir: Path | None = None, mirror_drive: bool = True, seed: 
             break
         _pick(c, "Edge: LowElong")
 
-    target_dir = out_dir or (REPO_ROOT / "results" / "error_analysis")
-    target_dir.mkdir(parents=True, exist_ok=True)
-    drive_dir = get_drive_root(create=True) / "results" / "error_analysis" if mirror_drive else None
+    target_dir, drive_dir = report_directories("local_union_ls_prototype", out_dir, mirror_drive)
 
     for fname, df in (
         ("ls_prototype_distribution.csv", df_dist),
@@ -715,12 +715,14 @@ def run_prototype(out_dir: Path | None = None, mirror_drive: bool = True, seed: 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Zero-GPU L+S Local Union vs Random Matched Prototype")
     parser.add_argument("--out-dir", type=str, default=None)
-    parser.add_argument("--no-drive-mirror", action="store_true")
+    mirror = parser.add_mutually_exclusive_group()
+    mirror.add_argument("--mirror-drive", action="store_true", help="Copy this recheck to a fresh Drive directory")
+    mirror.add_argument("--no-drive-mirror", action="store_true", help="Keep results local (default)")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     out = Path(args.out_dir) if args.out_dir else None
-    run_prototype(out_dir=out, mirror_drive=not args.no_drive_mirror, seed=args.seed)
+    run_prototype(out_dir=out, mirror_drive=args.mirror_drive, seed=args.seed)
 
 
 if __name__ == "__main__":

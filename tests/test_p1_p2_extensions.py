@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 
@@ -504,6 +505,17 @@ def test_proxy_ls_seed43_queue_and_isolated_eval(
     assert len(ev43["paired"]) == 3  # 3 decode modes x 1 pair (P_LS_local_or vs P_LS_none)
     assert set(ev43["paired"]["arm_a"].tolist()) == {"P_LS_local_or"}
     assert set(ev43["paired"]["arm_b"].tolist()) == {"P_LS_none"}
+
+    # A filtered recheck must preserve the historical comparison, including its header.
+    saved = ev43["paired_csv"].read_bytes()
+    single = evaluate_proxy_ls(
+        seed=43, arms=["P_LS_none"], out_dir=tmp_path / "single",
+        device="cpu", data_path=p_raw, split_path=paths["split_json"], baseline_seed=None,
+    )
+    with single["paired_csv"].open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        assert {"arm_a", "arm_b"}.issubset(reader.fieldnames) and not list(reader)
+    assert ev43["paired_csv"].read_bytes() == saved and not (tmp_path / "results/rechecks").exists()
 
     # Tampering seed in seed43/metadata.json must raise ValueError instead of silently evaluating wrong seed
     meta43_path = run_dirs[(43, "P_LS_local_or")] / "metadata.json"
