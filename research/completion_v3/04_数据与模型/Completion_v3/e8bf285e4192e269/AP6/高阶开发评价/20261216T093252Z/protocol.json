@@ -1,0 +1,42 @@
+{
+  "started": "2026-12-16T09:32:52+00:00",
+  "version": "e8bf285e4192e269",
+  "selection_sha256": "997a1aa8b46e5a07dcc597d3e3dd98643dfea9819c79c79ee21483fb1a72c6cf",
+  "raw_sha256": "03c886504193eb532180811a2c5d57b169614623ad1bb11da51b30fe8b5df5c9",
+  "split_sha256": "d817d9e495a20a22a9cf327fd9ab6063f66739bbed6a1f0c2319531208b8bfd3",
+  "script_sha256": "56fde91d3d0a11d1f1d88c043ade63e41a4c798b3b5f262b30c6a12c470d5ed0",
+  "replay_code_sha256": "599cedb9dcdd8600d3fce802083c059e1c6f24adfefcf4a7ccd0482949bc68f9",
+  "split": "standard.val",
+  "high_dev_unique": {
+    "3": 1200,
+    "4": 400
+  },
+  "dedup": "first matrix occurrence within standard.val orders 3 and 4, same target",
+  "low": "2102 original standard.val records, archived selected logits",
+  "test_used": false,
+  "labels": [
+    "C",
+    "D",
+    "EL",
+    "ER",
+    "L",
+    "NF",
+    "S",
+    "R"
+  ],
+  "threshold": 0.5,
+  "mode": "raw",
+  "device": "cpu",
+  "dtype": "float32",
+  "python": "3.12.10",
+  "numpy": "2.5.4",
+  "torch": "2.15.0+cpu",
+  "threads": 8,
+  "batch": 64,
+  "memory_format": "channels_last",
+  "metrics": [
+    "exact match",
+    "mean per-image Jaccard",
+    "FN and FP labels per 100 images"
+  ]
+}

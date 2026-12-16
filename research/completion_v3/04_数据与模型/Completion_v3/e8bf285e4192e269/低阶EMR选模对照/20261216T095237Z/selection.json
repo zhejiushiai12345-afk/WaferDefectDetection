@@ -1,0 +1,324 @@
+{
+  "started": "2026-12-16T09:52:36+00:00",
+  "locked": "2026-12-16T09:52:37+00:00",
+  "release": "e8bf285e4192e269424a8aa84ef10d52ed7b6a8c3c159a79fca5eb6f72cbcbc9",
+  "selection": "low_EMR",
+  "split": "standard.val orders 0,1,2",
+  "count": 2102,
+  "labels": [
+    "C",
+    "D",
+    "EL",
+    "ER",
+    "L",
+    "NF",
+    "S",
+    "R"
+  ],
+  "threshold": 0.5,
+  "mode": "raw",
+  "tie": "earliest maximum exact count among 30 epochs",
+  "high_dev_used_for_selection": false,
+  "test_used": false,
+  "ap_selection_sha256": "997a1aa8b46e5a07dcc597d3e3dd98643dfea9819c79c79ee21483fb1a72c6cf",
+  "sensitivity_only_on_fixed_checkpoints": [
+    0.4,
+    0.5,
+    0.6
+  ],
+  "selector_sha256": "471676f3498d527b5a223eef26cca96ba6c740841a5548f08c19c6e8f54b8ad1",
+  "source_sha256": "5af67bfac5f9e6f8805a4dc40c1784de584d4af4ce06d37e28955ae98898ed85",
+  "curve_sha256": "757ff2741b9c1792effd7c41f9b620166e67fada873090b1c65819a39be4efc0",
+  "jobs": [
+    {
+      "job": "seed42/L0",
+      "arm": "L0",
+      "seed": 42,
+      "epoch": 18,
+      "ap_epoch": 23,
+      "low_exact": 2081,
+      "ap_low_exact": 2073,
+      "tied_epochs": [
+        18
+      ],
+      "weight": "runs/e8bf285e4192e269/seed42/L0/epochs/epoch_18.pth",
+      "sha256": "3d42afdf91deb71f866910669a338c4c238e9c298cd7b95f2fa13db50fae298e",
+      "complete_sha256": "0faa12c1d9b375647ada412dd0f04cc32e6e8bc25aa235cd55c501811ed484a6",
+      "low_archive_sha256": "4e3c996c3bc4d8145f23733ffcff5144836286fa2ce48fcb3423bd749d1d67b5"
+    },
+    {
+      "job": "seed43/L0",
+      "arm": "L0",
+      "seed": 43,
+      "epoch": 22,
+      "ap_epoch": 24,
+      "low_exact": 2081,
+      "ap_low_exact": 2077,
+      "tied_epochs": [
+        22
+      ],
+      "weight": "runs/e8bf285e4192e269/seed43/L0/epochs/epoch_22.pth",
+      "sha256": "8d23ef2613ba12cda9c2f3d0d0c827684d151647cd3bb15096168f9d728b250d",
+      "complete_sha256": "cc093c27c3c2cb1e519c8b46f5677c2b6726e86f754a6c553cdfb2f609bcec6f",
+      "low_archive_sha256": "57d3d9a810f1cc6211fa3eaceb64d6f7cff4d4aa14c6e7df5c357721809259cf"
+    },
+    {
+      "job": "seed42/M",
+      "arm": "M",
+      "seed": 42,
+      "epoch": 30,
+      "ap_epoch": 29,
+      "low_exact": 2083,
+      "ap_low_exact": 2078,
+      "tied_epochs": [
+        30
+      ],
+      "weight": "runs/e8bf285e4192e269/seed42/M/epochs/epoch_30.pth",
+      "sha256": "bc1e5cb0337bca440f24f566facd0701345dcb63d296acba4fb73c0e754e9f6a",
+      "complete_sha256": "aa8551e1b143b6a7cd0dbf2105d229f46d72ac7fa83dcc17d7d7bf123a9b6776",
+      "low_archive_sha256": "f7c0ca5321cb354b2ad872a99265738c02a58f3056e3ad9d50f7a3274c66f51a"
+    },
+    {
+      "job": "seed43/M",
+      "arm": "M",
+      "seed": 43,
+      "epoch": 19,
+      "ap_epoch": 29,
+      "low_exact": 2078,
+      "ap_low_exact": 2076,
+      "tied_epochs": [
+        19
+      ],
+      "weight": "runs/e8bf285e4192e269/seed43/M/epochs/epoch_19.pth",
+      "sha256": "b89db02e36b26d05cb75f7ffd01184d0a556ff94183e1837c1be5606050e7dd3",
+      "complete_sha256": "c7eb9d0673ee1037c84ef20b9804bfa299cc4e566df3426757ecb66fa51b7ef0",
+      "low_archive_sha256": "8b59565f1a62552513ed2d7cb5ecc76e4f102ecdee094122513d8f4f9b08088c"
+    },
+    {
+      "job": "seed42/C0",
+      "arm": "C0",
+      "seed": 42,
+      "epoch": 29,
+      "ap_epoch": 25,
+      "low_exact": 2074,
+      "ap_low_exact": 2070,
+      "tied_epochs": [
+        29
+      ],
+      "weight": "runs/e8bf285e4192e269/seed42/C0/epochs/epoch_29.pth",
+      "sha256": "6677e6b4427fb92751468d508fa411a6ca03a416e58b9d205b4e2b1b2b7a6adb",
+      "complete_sha256": "f7bb2ac917bd747aaa20791b95c96e0ac9b4f07c02e6ac2b3de0705ed57e9f3c",
+      "low_archive_sha256": "a969c2f6999a04a73114b56482e9bf29fcc7993d33b3c25130ecb8a25aad7db8"
+    },
+    {
+      "job": "seed43/C0",
+      "arm": "C0",
+      "seed": 43,
+      "epoch": 20,
+      "ap_epoch": 19,
+      "low_exact": 2085,
+      "ap_low_exact": 2078,
+      "tied_epochs": [
+        20
+      ],
+      "weight": "runs/e8bf285e4192e269/seed43/C0/epochs/epoch_20.pth",
+      "sha256": "637d7c40bd2f30231eb8a80dd39049920256d29c420c47f0f271fb5d946aa2b5",
+      "complete_sha256": "2fdc28f512a4456d55ec87398f2bf885014e1a5410078c8ab089815fb9772e98",
+      "low_archive_sha256": "1173284226c3f306eea4cc40b9f7144897549a6c5974082d64fa5c0292de86e0"
+    },
+    {
+      "job": "seed42/O",
+      "arm": "O",
+      "seed": 42,
+      "epoch": 23,
+      "ap_epoch": 14,
+      "low_exact": 2073,
+      "ap_low_exact": 2072,
+      "tied_epochs": [
+        23
+      ],
+      "weight": "runs/e8bf285e4192e269/seed42/O/epochs/epoch_23.pth",
+      "sha256": "ea9cb86d8d4e278f4fd5f84a6bf0f28ee356937194cb88a57717fef818204be8",
+      "complete_sha256": "bb472c781976edf6b804e06ae7cf822d8807ccfdc7c7e8ff33ed4ce8f2fdcef6",
+      "low_archive_sha256": "5fbe0e313a37b11d5e2270371f48cb9bd5d265f2017e29d1146b119f7aca7fbb"
+    },
+    {
+      "job": "seed43/O",
+      "arm": "O",
+      "seed": 43,
+      "epoch": 22,
+      "ap_epoch": 14,
+      "low_exact": 2073,
+      "ap_low_exact": 2055,
+      "tied_epochs": [
+        22
+      ],
+      "weight": "runs/e8bf285e4192e269/seed43/O/epochs/epoch_22.pth",
+      "sha256": "98ca55c42d21362ab19ca202bf091c3ef7557e011b81070e53f7f241eae92c70",
+      "complete_sha256": "eb92209ebeddd5b31895fd8f3cf78be88310db5c51dbc716627943efc8e2b53d",
+      "low_archive_sha256": "79ee53fc3886be993e0392afe77d6f5b37452d00e66d79962a62466b558fda13"
+    },
+    {
+      "job": "seed42/C3-20",
+      "arm": "C3-20",
+      "seed": 42,
+      "epoch": 30,
+      "ap_epoch": 10,
+      "low_exact": 2081,
+      "ap_low_exact": 2070,
+      "tied_epochs": [
+        30
+      ],
+      "weight": "runs/e8bf285e4192e269/seed42/C3-20/epochs/epoch_30.pth",
+      "sha256": "638c8ab453220d29b25c2602cfb29820d794bdcabbc2be685618c8eae7db6c30",
+      "complete_sha256": "fd6de02ec3bccf89bfc56a73b63d698a195a6c682c9b3aceb4b4f7c6d3fad339",
+      "low_archive_sha256": "a0859fa139186df61401b6531f01daac1d630ba538e2eaa22db1b0aa4fe12f89"
+    },
+    {
+      "job": "seed43/C3-20",
+      "arm": "C3-20",
+      "seed": 43,
+      "epoch": 29,
+      "ap_epoch": 27,
+      "low_exact": 2077,
+      "ap_low_exact": 2075,
+      "tied_epochs": [
+        29
+      ],
+      "weight": "runs/e8bf285e4192e269/seed43/C3-20/epochs/epoch_29.pth",
+      "sha256": "e90942e3459ae999e37c82eab2da561494266b5170d9294774ac1a414bf70441",
+      "complete_sha256": "30a51e12ec127d50caaa3f236fee5037890ed4211e6b60e5ad6a73ff7e85dc5c",
+      "low_archive_sha256": "4ee214317fb9491f76ff435b2cb5e00fcb90c2a030b8e9f9bed9943c62b08f52"
+    },
+    {
+      "job": "seed42/C1",
+      "arm": "C1",
+      "seed": 42,
+      "epoch": 23,
+      "ap_epoch": 8,
+      "low_exact": 2073,
+      "ap_low_exact": 2056,
+      "tied_epochs": [
+        23
+      ],
+      "weight": "runs/e8bf285e4192e269/seed42/C1/epochs/epoch_23.pth",
+      "sha256": "ebf36a8527bc1b23cb8cac015cfac1a8f35af1d53343b26a192271d58c7a1045",
+      "complete_sha256": "0f8dae540a7b8fb6af8f645ab5861435e97b82f1d7d722fc3687ab46563fed3c",
+      "low_archive_sha256": "21beb677d7c8ecfcfb4024006804e3645f2cf519ef3beb1b05c72de4751fb6a1"
+    },
+    {
+      "job": "seed43/C1",
+      "arm": "C1",
+      "seed": 43,
+      "epoch": 30,
+      "ap_epoch": 26,
+      "low_exact": 2078,
+      "ap_low_exact": 2065,
+      "tied_epochs": [
+        30
+      ],
+      "weight": "runs/e8bf285e4192e269/seed43/C1/epochs/epoch_30.pth",
+      "sha256": "ef6f694f68a5012a58b76149870c893d072e921957898a0ee74f79a08ae8851c",
+      "complete_sha256": "42aa3bf1f2d2ae15a09112804eeef82bbdfe6588c4c583235517ce0aad5e9b13",
+      "low_archive_sha256": "a342e2be66959d462652feafac46b8be843949418acb4752f5dfb12bf167ee31"
+    },
+    {
+      "job": "seed42/C2",
+      "arm": "C2",
+      "seed": 42,
+      "epoch": 27,
+      "ap_epoch": 28,
+      "low_exact": 2080,
+      "ap_low_exact": 2076,
+      "tied_epochs": [
+        27
+      ],
+      "weight": "runs/e8bf285e4192e269/seed42/C2/epochs/epoch_27.pth",
+      "sha256": "d6375ad9f1b0f5ccbe85ed2ea27ab35ea954e13b896554482df0955ff078b1ce",
+      "complete_sha256": "739be55897253a032a842ce1a4fa23b011b3402d9381521202e5129655068076",
+      "low_archive_sha256": "dac0bdb706fa644a2cf8b2ac2ca842c42c94252b0f83cb5d693c2208d775e6b0"
+    },
+    {
+      "job": "seed43/C2",
+      "arm": "C2",
+      "seed": 43,
+      "epoch": 20,
+      "ap_epoch": 24,
+      "low_exact": 2076,
+      "ap_low_exact": 2076,
+      "tied_epochs": [
+        20,
+        24
+      ],
+      "weight": "runs/e8bf285e4192e269/seed43/C2/epochs/epoch_20.pth",
+      "sha256": "35e7a8de71603a5e43b63e319a9093c037e4f78a821da9f6dee7d75e2b11f6af",
+      "complete_sha256": "11bc42132252e83672e8c9ef806884adbf5dc5ea50d03ea6a9e1de68e5900bde",
+      "low_archive_sha256": "1fb8977033c2ae9e1e2c8ce3629f4dac35cdadc3b49f9cfc45c543b248f1a3e4"
+    },
+    {
+      "job": "seed42/C3-10",
+      "arm": "C3-10",
+      "seed": 42,
+      "epoch": 28,
+      "ap_epoch": 10,
+      "low_exact": 2072,
+      "ap_low_exact": 2039,
+      "tied_epochs": [
+        28
+      ],
+      "weight": "runs/e8bf285e4192e269/seed42/C3-10/epochs/epoch_28.pth",
+      "sha256": "05798feb34019515e807fa3f30f3911e18774501692186f680b6234310b9918e",
+      "complete_sha256": "0ce3e7ba746d670efabba9459d0446591190d7811bcd471200c58e4afc376dff",
+      "low_archive_sha256": "09e8ab449796aec149199728c2f49abd33bf8ff7b039e0a81a9fd13469ce6c3a"
+    },
+    {
+      "job": "seed43/C3-10",
+      "arm": "C3-10",
+      "seed": 43,
+      "epoch": 29,
+      "ap_epoch": 4,
+      "low_exact": 2077,
+      "ap_low_exact": 2018,
+      "tied_epochs": [
+        29
+      ],
+      "weight": "runs/e8bf285e4192e269/seed43/C3-10/epochs/epoch_29.pth",
+      "sha256": "2f7c59b581c7ce9b864054793b001216b776a880f7e368e8350059a87e46e1de",
+      "complete_sha256": "7d575d2582236bc0d7c177bae0913ee7a1fa6df6ac4459e6d61a43bbc887353b",
+      "low_archive_sha256": "e25a59c5f277cfffe0e9b796112ca09c84bd44a0e1e8b85b6cc21328182bfd4e"
+    },
+    {
+      "job": "seed42/C3-30",
+      "arm": "C3-30",
+      "seed": 42,
+      "epoch": 24,
+      "ap_epoch": 22,
+      "low_exact": 2077,
+      "ap_low_exact": 2070,
+      "tied_epochs": [
+        24,
+        25
+      ],
+      "weight": "runs/e8bf285e4192e269/seed42/C3-30/epochs/epoch_24.pth",
+      "sha256": "7fafb9c0202d58fe963b833caa2ad38f6d998106e3819a4c2bc235b714a24822",
+      "complete_sha256": "9dc8599832ae7ace5a466f1cf7478eb0e61c904496b467eca7c5cf45c72abae0",
+      "low_archive_sha256": "4161d49234b39178f7b534a85b0a596636ee03dbbc4c526d30a29da3d75fb7c5"
+    },
+    {
+      "job": "seed43/C3-30",
+      "arm": "C3-30",
+      "seed": 43,
+      "epoch": 24,
+      "ap_epoch": 27,
+      "low_exact": 2078,
+      "ap_low_exact": 2071,
+      "tied_epochs": [
+        24
+      ],
+      "weight": "runs/e8bf285e4192e269/seed43/C3-30/epochs/epoch_24.pth",
+      "sha256": "d53470864d7ab08d781c6046dd68e6461a9b92c6b3483f1ae0f47c618b763158",
+      "complete_sha256": "3bf7ed80e126ceb5bacc6db4b502960b4c6cbf043a7ae26b2d3b243417cc73a8",
+      "low_archive_sha256": "deedc4660f9a4074d1a6338ced25eb4786f9335eb994027e312dc0501f196331"
+    }
+  ]
+}

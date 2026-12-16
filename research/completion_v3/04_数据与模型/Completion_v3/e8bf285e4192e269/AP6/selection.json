@@ -1,0 +1,233 @@
+{
+  "schema": 1,
+  "release": "e8bf285e4192e269424a8aa84ef10d52ed7b6a8c3c159a79fca5eb6f72cbcbc9",
+  "archive": "ap6_e8bf285e4192e269.zip",
+  "archive_sha256": "fce8d41a8f4d2f8b53cc32d40ae35ec801a932aefc4e1c72015c26b715e943e9",
+  "criterion": "low_AP6",
+  "tie_rule": "earliest within 1e-8 of maximum",
+  "epsilon": 1e-08,
+  "inputs": "stored validation logits",
+  "high_dev_used": false,
+  "test_used": false,
+  "validation_n": 2102,
+  "validation_split": "standard.val orders 0,1,2",
+  "model_labels": [
+    "C",
+    "D",
+    "EL",
+    "ER",
+    "L",
+    "NF",
+    "S",
+    "R"
+  ],
+  "score_labels": [
+    "C",
+    "D",
+    "EL",
+    "ER",
+    "L",
+    "S"
+  ],
+  "curve_sha256": "be60fdf09e5912f7f83a16b3476d000f35656d9fb28c3170852a0d80bfbd6a09",
+  "jobs": [
+    {
+      "job": "seed42/L0",
+      "arm": "L0",
+      "seed": 42,
+      "epoch": 23,
+      "ap6": 0.9997293728428956,
+      "weight": "runs/e8bf285e4192e269/seed42/L0/epochs/epoch_23.pth",
+      "sha256": "14d064bbd467096094ae3ea12cbdbe35f1ba8224fda9bc19ea12b7e65e55d10a",
+      "complete_sha256": "0faa12c1d9b375647ada412dd0f04cc32e6e8bc25aa235cd55c501811ed484a6",
+      "train_gpu": "NVIDIA L4"
+    },
+    {
+      "job": "seed43/L0",
+      "arm": "L0",
+      "seed": 43,
+      "epoch": 24,
+      "ap6": 0.9996966364983426,
+      "weight": "runs/e8bf285e4192e269/seed43/L0/epochs/epoch_24.pth",
+      "sha256": "359cd37155d9a98eaa51dff22ebefca7d32386937c644cd17db6e0446aede665",
+      "complete_sha256": "cc093c27c3c2cb1e519c8b46f5677c2b6726e86f754a6c553cdfb2f609bcec6f",
+      "train_gpu": "Tesla T4"
+    },
+    {
+      "job": "seed42/M",
+      "arm": "M",
+      "seed": 42,
+      "epoch": 29,
+      "ap6": 0.9998582635045551,
+      "weight": "runs/e8bf285e4192e269/seed42/M/epochs/epoch_29.pth",
+      "sha256": "38e8fad71b8dc7ee2f2e3050a5ae4631adf9aeb9aa3c84ae68777b1e868a2d9b",
+      "complete_sha256": "aa8551e1b143b6a7cd0dbf2105d229f46d72ac7fa83dcc17d7d7bf123a9b6776",
+      "train_gpu": "NVIDIA L4"
+    },
+    {
+      "job": "seed43/M",
+      "arm": "M",
+      "seed": 43,
+      "epoch": 29,
+      "ap6": 0.9997620418101135,
+      "weight": "runs/e8bf285e4192e269/seed43/M/epochs/epoch_29.pth",
+      "sha256": "1e6445a6fc16c76c43d76b610fe573691aa0ab4c8b3a881aaed19b608b04be54",
+      "complete_sha256": "c7eb9d0673ee1037c84ef20b9804bfa299cc4e566df3426757ecb66fa51b7ef0",
+      "train_gpu": "Tesla T4"
+    },
+    {
+      "job": "seed42/C0",
+      "arm": "C0",
+      "seed": 42,
+      "epoch": 25,
+      "ap6": 0.9997218556435369,
+      "weight": "runs/e8bf285e4192e269/seed42/C0/epochs/epoch_25.pth",
+      "sha256": "12e5f8a42025466aee4ea128dfe6c43dc5b672bced60416404a74e821aa77e22",
+      "complete_sha256": "f7bb2ac917bd747aaa20791b95c96e0ac9b4f07c02e6ac2b3de0705ed57e9f3c",
+      "train_gpu": "NVIDIA L4"
+    },
+    {
+      "job": "seed43/C0",
+      "arm": "C0",
+      "seed": 43,
+      "epoch": 19,
+      "ap6": 0.9997702466281028,
+      "weight": "runs/e8bf285e4192e269/seed43/C0/epochs/epoch_19.pth",
+      "sha256": "9b6af82313b292aeb2a9ed4e6cac4d70dad972f6fdb650e347e472c69a01d625",
+      "complete_sha256": "2fdc28f512a4456d55ec87398f2bf885014e1a5410078c8ab089815fb9772e98",
+      "train_gpu": "Tesla T4"
+    },
+    {
+      "job": "seed42/O",
+      "arm": "O",
+      "seed": 42,
+      "epoch": 14,
+      "ap6": 0.9995722709651109,
+      "weight": "runs/e8bf285e4192e269/seed42/O/epochs/epoch_14.pth",
+      "sha256": "5f151b309bcbcee9e12a253cfa7c43d7bcc3b1626b30278c5865720b4d4185fb",
+      "complete_sha256": "bb472c781976edf6b804e06ae7cf822d8807ccfdc7c7e8ff33ed4ce8f2fdcef6",
+      "train_gpu": "NVIDIA L4"
+    },
+    {
+      "job": "seed43/O",
+      "arm": "O",
+      "seed": 43,
+      "epoch": 14,
+      "ap6": 0.9991316275700989,
+      "weight": "runs/e8bf285e4192e269/seed43/O/epochs/epoch_14.pth",
+      "sha256": "22b04efb26f961fd613590997e0a119999043f22c9f6b5ef880475d826aed4cf",
+      "complete_sha256": "eb92209ebeddd5b31895fd8f3cf78be88310db5c51dbc716627943efc8e2b53d",
+      "train_gpu": "Tesla T4"
+    },
+    {
+      "job": "seed42/C3-20",
+      "arm": "C3-20",
+      "seed": 42,
+      "epoch": 10,
+      "ap6": 0.9993522197603149,
+      "weight": "runs/e8bf285e4192e269/seed42/C3-20/epochs/epoch_10.pth",
+      "sha256": "4b46b5359b13b682894571addd6302e9703f6121731e0c17f3e8d0d72ebd0d61",
+      "complete_sha256": "fd6de02ec3bccf89bfc56a73b63d698a195a6c682c9b3aceb4b4f7c6d3fad339",
+      "train_gpu": "NVIDIA L4"
+    },
+    {
+      "job": "seed43/C3-20",
+      "arm": "C3-20",
+      "seed": 43,
+      "epoch": 27,
+      "ap6": 0.999360778943477,
+      "weight": "runs/e8bf285e4192e269/seed43/C3-20/epochs/epoch_27.pth",
+      "sha256": "cbb6aee6dd4bd4a5929e2af556f9b9a4a201c9e8a60b7638b02012cc47ae685f",
+      "complete_sha256": "30a51e12ec127d50caaa3f236fee5037890ed4211e6b60e5ad6a73ff7e85dc5c",
+      "train_gpu": "Tesla T4"
+    },
+    {
+      "job": "seed42/C1",
+      "arm": "C1",
+      "seed": 42,
+      "epoch": 8,
+      "ap6": 0.9992044446510088,
+      "weight": "runs/e8bf285e4192e269/seed42/C1/epochs/epoch_08.pth",
+      "sha256": "b51b0b1d7c9a118bbe349117f593dec5391eae5f879340b55dea95bfa6039eed",
+      "complete_sha256": "0f8dae540a7b8fb6af8f645ab5861435e97b82f1d7d722fc3687ab46563fed3c",
+      "train_gpu": "NVIDIA L4"
+    },
+    {
+      "job": "seed43/C1",
+      "arm": "C1",
+      "seed": 43,
+      "epoch": 26,
+      "ap6": 0.9992845107883088,
+      "weight": "runs/e8bf285e4192e269/seed43/C1/epochs/epoch_26.pth",
+      "sha256": "addde4ee1957b67f805a402a34c04035245230086d50638308d6017c5b2520e5",
+      "complete_sha256": "42aa3bf1f2d2ae15a09112804eeef82bbdfe6588c4c583235517ce0aad5e9b13",
+      "train_gpu": "Tesla T4"
+    },
+    {
+      "job": "seed42/C2",
+      "arm": "C2",
+      "seed": 42,
+      "epoch": 28,
+      "ap6": 0.9996653789916984,
+      "weight": "runs/e8bf285e4192e269/seed42/C2/epochs/epoch_28.pth",
+      "sha256": "e767a6856fc955d2d8867b94a0163a64652ec88f9591033015eb114b5e5b8c14",
+      "complete_sha256": "739be55897253a032a842ce1a4fa23b011b3402d9381521202e5129655068076",
+      "train_gpu": "NVIDIA L4"
+    },
+    {
+      "job": "seed43/C2",
+      "arm": "C2",
+      "seed": 43,
+      "epoch": 24,
+      "ap6": 0.9997247739632451,
+      "weight": "runs/e8bf285e4192e269/seed43/C2/epochs/epoch_24.pth",
+      "sha256": "4534b16ba3a8d4e20c9bf052abf9f675d037aa4df3f2834711e21bf80798f343",
+      "complete_sha256": "11bc42132252e83672e8c9ef806884adbf5dc5ea50d03ea6a9e1de68e5900bde",
+      "train_gpu": "Tesla T4"
+    },
+    {
+      "job": "seed42/C3-10",
+      "arm": "C3-10",
+      "seed": 42,
+      "epoch": 10,
+      "ap6": 0.9993263745196134,
+      "weight": "runs/e8bf285e4192e269/seed42/C3-10/epochs/epoch_10.pth",
+      "sha256": "eaeb5b4ee039a10f3e1d81e4d3c5de76f52526a28e53e489d01b5c34f27079e6",
+      "complete_sha256": "0ce3e7ba746d670efabba9459d0446591190d7811bcd471200c58e4afc376dff",
+      "train_gpu": "NVIDIA L4"
+    },
+    {
+      "job": "seed43/C3-10",
+      "arm": "C3-10",
+      "seed": 43,
+      "epoch": 4,
+      "ap6": 0.9992987476271766,
+      "weight": "runs/e8bf285e4192e269/seed43/C3-10/epochs/epoch_04.pth",
+      "sha256": "16137dc78b9ee19a2e6bfefbda0b5c736e3ba3d99ee3e7604b935dc165ce96f3",
+      "complete_sha256": "7d575d2582236bc0d7c177bae0913ee7a1fa6df6ac4459e6d61a43bbc887353b",
+      "train_gpu": "Tesla T4"
+    },
+    {
+      "job": "seed42/C3-30",
+      "arm": "C3-30",
+      "seed": 42,
+      "epoch": 22,
+      "ap6": 0.9995430009249421,
+      "weight": "runs/e8bf285e4192e269/seed42/C3-30/epochs/epoch_22.pth",
+      "sha256": "720c17f4540ea32047085ac6368dbb0f9daf44c43aa670b1b3651159a8ce1f80",
+      "complete_sha256": "9dc8599832ae7ace5a466f1cf7478eb0e61c904496b467eca7c5cf45c72abae0",
+      "train_gpu": "NVIDIA L4"
+    },
+    {
+      "job": "seed43/C3-30",
+      "arm": "C3-30",
+      "seed": 43,
+      "epoch": 27,
+      "ap6": 0.99915359814918,
+      "weight": "runs/e8bf285e4192e269/seed43/C3-30/epochs/epoch_27.pth",
+      "sha256": "b16580a1de50f1e556d14fe5dd7ad809f84e55dcd031c9f81106b0d089fdc319",
+      "complete_sha256": "3bf7ed80e126ceb5bacc6db4b502960b4c6cbf043a7ae26b2d3b243417cc73a8",
+      "train_gpu": "Tesla T4"
+    }
+  ]
+}

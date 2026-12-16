@@ -1,0 +1,22 @@
+{
+  "started": "2026-12-16T09:53:31+00:00",
+  "selection_sha256": "4e4ac9e4241ebf5dae29fe5433efe2a9901dd8f4d478b1f861dedd30e7734408",
+  "index_and_ap6_predictions": "20261216T093252Z",
+  "ap6_complete_sha256": "3709f782db3cb7a4c9d52b6f7d9de2efcb79a9b3e300f8fabf4b27a1cf4e6771",
+  "script_sha256": "41ea62d505e6ec2d611925963533fa91f92122e291f520de80db5c779d626cb2",
+  "device": "cpu",
+  "threads": 8,
+  "batch": 64,
+  "torch": "2.15.0+cpu",
+  "numpy": "2.5.4",
+  "split": "standard.val",
+  "high_unique": [
+    1200,
+    400
+  ],
+  "low_original": 2102,
+  "mode": "raw",
+  "threshold": 0.5,
+  "checkpoint_selection": "low_EMR",
+  "test_used": false
+}
