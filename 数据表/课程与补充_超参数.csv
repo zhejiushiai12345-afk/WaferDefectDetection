@@ -1,0 +1,15 @@
+﻿组别,arch,loss,seed,augmentation,synthetic_ratio,batch_size,lr,weight_decay,max_steps,eval_interval,weight_rule,weight_cap,max_area,focal_gamma,focal_alpha,mixup_alpha,cutmix_alpha
+A1,resnet18,bce,42,none,0.0,128,0.001,0.0001,7140,238,none,15.0,0,,,,
+A2,resnet18,weighted_bce,42,none,0.0,128,0.001,0.0001,7140,238,sqrt_neg_pos_ratio_cap,15.0,0,,,,
+A3,dcnet,bce,42,none,0.0,128,0.001,0.0001,7140,238,none,15.0,0,,,,
+A4,dcnet,weighted_bce,42,none,0.0,128,0.001,0.0001,7140,238,sqrt_neg_pos_ratio_cap,15.0,0,,,,
+A5,resnet18,focal,42,none,0.0,128,0.001,0.0001,7140,238,none,15.0,0,2.0,,,
+B1,resnet18,weighted_bce,42,none,0.0,128,0.001,0.0001,2130,71,sqrt_neg_pos_ratio_cap,15.0,0,,,,
+B2,resnet18,weighted_bce,42,union_direct,0.25,128,0.001,0.0001,2130,71,sqrt_neg_pos_ratio_cap,15.0,1,,,,
+B3,resnet18,weighted_bce,42,union_denoised,0.25,128,0.001,0.0001,2130,71,sqrt_neg_pos_ratio_cap,15.0,1,,,,
+B4,resnet18,weighted_bce,42,mixup,0.25,128,0.001,0.0001,2130,71,sqrt_neg_pos_ratio_cap,15.0,0,,,0.4,
+B5,resnet18,weighted_bce,42,cutmix,0.25,128,0.001,0.0001,2130,71,sqrt_neg_pos_ratio_cap,15.0,0,,,,1.0
+B2_real_resample,resnet18,weighted_bce,42,real_resample,0.25,128,0.001,0.0001,2130,71,sqrt_neg_pos_ratio_cap,15.0,0,,,,
+B6_local_s5,resnet18,weighted_bce,42,local_transplant_s5,0.096105,128,0.001,0.0001,2130,71,sqrt_neg_pos_ratio_cap,15.0,0,,,,
+B6_local_all13,resnet18,weighted_bce,42,local_transplant_all13,0.25,128,0.001,0.0001,2130,71,sqrt_neg_pos_ratio_cap,15.0,0,,,,
+B6_full_or_all13,resnet18,weighted_bce,42,full_or_all13,0.25,128,0.001,0.0001,2130,71,sqrt_neg_pos_ratio_cap,15.0,0,,,,

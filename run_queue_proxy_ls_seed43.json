@@ -1,8 +1,0 @@
-{
-  "version": "2.2",
-  "description": "Developmental held-out L+S proxy seed=43 replication queue (2 core arms: P_LS_none vs P_LS_local_or; same frozen split, 200-pair manifest, hyperparams, and 2,070-step budget).",
-  "queue": [
-    {"experiment_id": "P_LS_none", "config": "configs/P_LS_none.json", "seed": 43, "commit": "HEAD", "status": "pending"},
-    {"experiment_id": "P_LS_local_or", "config": "configs/P_LS_local_or.json", "seed": 43, "commit": "HEAD", "status": "pending"}
-  ]
-}

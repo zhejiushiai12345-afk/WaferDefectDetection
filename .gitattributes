@@ -1,4 +1,0 @@
-# These reviewed files must survive checkout with the same bytes on Windows and Linux.
-/assets/archive_sha256.json text eol=lf
-/results/error_analysis/statistical_audit/*.csv text eol=lf
-/results/error_analysis/boundary_audit/*.csv text eol=lf

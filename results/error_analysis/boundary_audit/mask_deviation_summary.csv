@@ -1,5 +1,0 @@
-split,n_total,total_with_S,total_NF_or_R,d_1_to_4_count,d_1_to_4_all_have_S,d_1_to_4_d1,d_1_to_4_d2,d_1_to_4_d3,d_1_to_4_d4,d_1_to_4_missing_inside_v0,d_1_to_4_extra_failed_outside_v0,d_1_to_4_extra_normal_outside_v0,d_gt_4_count,d_gt_4_tp_nfr,d_gt_4_fp_nfr,d_gt_4_fn_nfr,d_gt_4_nf_count,d_gt_4_r_count,d_gt_4_missing_inside_v0,d_gt_4_extra_normal_outside_v0,d_gt_4_extra_failed_outside_v0
-comp_gen.train,9011,1800,811,618,True,494,112,10,2,0,756,0,811,811,0,0,119,692,12959,56284,26431
-comp_gen.val,2102,600,102,204,True,163,37,4,0,0,249,0,102,102,0,0,15,87,1670,7146,3121
-standard.test,3802,1900,102,583,True,458,108,17,0,0,725,0,102,102,0,0,15,87,1729,6869,3290
-standard.test_order34_unique,1600,1200,0,379,True,290,79,10,0,0,478,0,0,0,0,0,0,0,0,0,0
